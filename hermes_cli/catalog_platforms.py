@@ -19,12 +19,14 @@ left-core migration, so credentials added to a served profile after boot are pic
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Callable
 
 logger = logging.getLogger(__name__)
 
 _attempted: dict[str, str] = {}  # home key -> settings fingerprint last tried
+_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
 
 def _configured(entry, home: Path) -> bool:
@@ -32,7 +34,11 @@ def _configured(entry, home: Path) -> bool:
     env for the launch home): read as :func:`left_core_migration.homes._home_env` reads a platform credential."""
     from hermes_cli.left_core_migration.homes import _home_env
     names = entry.capabilities.requires_env
-    return bool(names) and all(_home_env(home, name, process_env=True) for name in names)
+    return (
+        bool(names)
+        and all(isinstance(name, str) and bool(_ENV_VAR_RE.match(name)) for name in names)
+        and all(_home_env(home, name, process_env=True) for name in names)
+    )
 
 
 def _served_env(home: Path) -> set[str]:
