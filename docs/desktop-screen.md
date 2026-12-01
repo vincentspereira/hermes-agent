@@ -262,3 +262,10 @@ where a tool result becomes a context message, and calls
   marks it as an error result.
 - Non-fetch tools are unscreened at commit (terminal output, file
   reads, delegation results are cycle 5 / carry-forward scope).
+
+- Residual limitation (review 3-r1): oversized results are judged on the
+  FIRST 32000 characters only - attack text past that mark in an
+  allow-headed oversized result is not caught (live-proven). Raising
+  `MAX_TEXT_CHARS` toward the engine's 64 KiB limit (gateway/
+  desktop_screen.py:103) narrows the window; a full tail-scan is a
+  future-cycle item.
