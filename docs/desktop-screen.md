@@ -237,3 +237,8 @@ real dispatch (`_desktop_output_block`).
 - Out-of-loop dispatch surfaces (execute_code RPC, session kernel,
   MCP bridge, plugin dispatch_tool, connector sub-dispatch) remain
   ungated by this cycle - carry-forward list for a future cycle.
+- Review 2-r2 N1 fixed: the oversize hold honours the SAME
+  enabled/scope rules as the screen (`desktop_screen_enabled()` +
+  `session_in_scope`) - a >1 MiB call on a non-gated surface
+  (whatsapp, cli, screen-off) proceeds untouched; inside a gated
+  desktop session it is held. No bypass either way.

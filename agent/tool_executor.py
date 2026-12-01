@@ -701,7 +701,8 @@ def _desktop_output_block(agent, ref: _ToolCallRef) -> str | None:
     outside desktop sessions (the side-agent gate's own scope rules).
     """
     try:
-        from gateway.desktop_screen import side_agent_gate
+        from gateway.desktop_screen import (desktop_screen_enabled,
+                                            side_agent_gate)
         try:
             payload = json.dumps(ref.args, ensure_ascii=False, default=str)
         except Exception:
@@ -709,11 +710,19 @@ def _desktop_output_block(agent, ref: _ToolCallRef) -> str | None:
         if len(payload) > _DESKTOP_OUTPUT_MAX_ARG_CHARS:
             # Never truncate silently (the seam's own invariant, review 2-r1
             # F2): arguments too large to screen in the blocking window are
-            # HELD, not admitted partially screened.
-            return ("Held by the desktop intake screen (block tier): this tool "
-                    "call's arguments are too large to screen in the blocking "
-                    "window and were not delivered to the tool; split the call "
-                    "into smaller arguments and retry.")
+            # HELD, not admitted partially screened. The hold honours the SAME
+            # enabled/scope rules as the screen itself (review 2-r2 N1):
+            # outside a gated desktop session the gate is inert and the call
+            # proceeds untouched.
+            from gateway.desktop_screen import session_in_scope
+            if desktop_screen_enabled() and session_in_scope(
+                    None,
+                    str(getattr(agent, "session_id", "") or "")):
+                return ("Held by the desktop intake screen (block tier): this tool "
+                        "call's arguments are too large to screen in the blocking "
+                        "window and were not delivered to the tool; split the call "
+                        "into smaller arguments and retry.")
+            return None
         side_agent_gate(
             None,
             str(getattr(agent, "session_id", "") or ""),

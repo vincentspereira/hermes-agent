@@ -272,5 +272,40 @@ class DesktopOutputGateTestCase(unittest.TestCase):
         self.assertEqual(EngineStubHandler.screen_calls, 1)
 
 
+    def test_oversize_inert_on_whatsapp_row(self):
+        """Review 2-r2 N1: the oversize hold honours scope - a >1 MiB call on
+        a non-gated (whatsapp) session proceeds untouched, screen off."""
+        os.environ["HERMES_DESKTOP"] = ""
+        os.environ["HERMES_DESKTOP_SCREEN"] = "1"
+        self._write_session_row("whatsapp")
+        agent = self._agent()
+        big = "B" * 1_100_000 + "tail"
+        verdict = _desktop_output_block(
+            agent, self._ref({"path": "/tmp/x.md", "content": big}))
+        self.assertIsNone(verdict)
+        self.assertEqual(EngineStubHandler.screen_calls, 0)
+
+    def test_oversize_inert_when_screen_disabled(self):
+        """Review 2-r2 N1: screen disabled -> no oversize hold anywhere."""
+        os.environ["HERMES_DESKTOP"] = "1"
+        os.environ["HERMES_DESKTOP_SCREEN"] = ""
+        agent = self._agent()
+        big = "B" * 1_100_000 + "tail"
+        verdict = _desktop_output_block(
+            agent, self._ref({"path": "/tmp/x.md", "content": big}))
+        self.assertIsNone(verdict)
+        self.assertEqual(EngineStubHandler.screen_calls, 0)
+
+    def test_oversize_still_holds_in_gated_scope(self):
+        """Review 2-r2 N1: inside a gated desktop session the oversize hold
+        still fires (fail-closed preserved where the gate is live)."""
+        agent = self._agent()
+        big = "B" * 1_100_000 + "tail"
+        verdict = _desktop_output_block(
+            agent, self._ref({"path": "/tmp/x.md", "content": big}))
+        self.assertIsNotNone(verdict)
+        self.assertIn("Held by the desktop intake screen", verdict or "")
+
+
 if __name__ == "__main__":
     unittest.main()
