@@ -684,6 +684,37 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
         return None, ref.args
 
 
+def _desktop_output_block(agent, ref: _ToolCallRef) -> str | None:
+    """The desktop intake screen's verdict on the MODEL-WRITTEN tool arguments
+    (W1 cycle 2: output verification), or ``None`` to proceed.
+
+    Screens the final (post-rewrite) arguments of the call in desktop-scoped
+    sessions only; a block refuses just this call - the turn continues and the
+    model receives the hold notice as the tool's result, mirroring
+    hosted/scope blocks. Fail-open on any error (Phase-2 convention) and inert
+    outside desktop sessions (the side-agent gate's own scope rules).
+    """
+    try:
+        from gateway.desktop_screen import side_agent_gate
+        try:
+            payload = json.dumps(ref.args, ensure_ascii=False, default=str)
+        except Exception:
+            payload = str(ref.args)
+        side_agent_gate(
+            None,
+            str(getattr(agent, "session_id", "") or ""),
+            [payload[:1048576]],
+            "desktop-output",
+            agent=agent,
+        )
+        return None
+    except Exception as exc:
+        notice = getattr(exc, "wire_message", None)
+        if getattr(exc, "reason", "") == "desktop_screen_hold" and notice:
+            return str(notice)
+        return None  # fail-open: the screen never vetoes by crashing
+
+
 def _dispatch_authorized_once(
     agent,
     state: _ManagedToolResult,
@@ -733,6 +764,17 @@ def _dispatch_authorized_once(
                 "argument_paths": pruned_paths,
             }
             block_error_type = _PRUNED_TOOL_ARGUMENTS_ERROR
+
+    # W1 cycle 2: the model's own tool arguments are OUTPUT the system acts on
+    # (fetch targets, file writes, message bodies, commands). Screen the final
+    # (post-rewrite) arguments in desktop-scoped sessions; a block refuses only
+    # this call - the turn continues and the model sees the refusal as the tool
+    # result, exactly like hosted/scope blocks.
+    if block_body is None:
+        output_block = _desktop_output_block(agent, ref)
+        if output_block is not None:
+            block_body = {"error": output_block}
+            block_error_type = "desktop_output_hold"
 
     guardrail_decision = None
     if block_body is None:

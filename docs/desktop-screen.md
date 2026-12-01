@@ -200,3 +200,23 @@ normal answer) and one pasted attack string (expect the hold notice
 4. Verify: benign message answers normally; attack paste is held
    with the notice; `grep block ~/.hermes/logs/desktop-screen.log`;
    dashboard /metrics carries purpose `desktop-screen`.
+
+## Cycle 2 (output verification, W1)
+
+Model-written TOOL-CALL arguments are output the system acts on (fetch
+targets, file bodies, command lines, message payloads). The gate sits
+in `_dispatch_authorized_once` (`agent/tool_executor.py`) - the single
+choke every sequential, concurrent and segmented call funnels through -
+AFTER plugin modify hooks (final arguments) and BEFORE guardrails and
+real dispatch (`_desktop_output_block`).
+
+- Subject: `desktop-output`; scope/flags/budget/logging identical to
+  every other seam (desktop-scoped sessions only, env-gated, fail-open).
+- A block refuses ONLY the tool call: `{"error": <hold notice>}` with
+  `error_type=desktop_output_hold`; the turn continues and the model
+  sees the refusal as the tool result (hosted/scope-block semantics).
+- Cost note: one engine screen per tool call in scoped turns; the
+  engine's local latency (sub-second) keeps multi-call turns fast.
+- Design boundary (owner decision 2026-11-14, P3): chat PROSE replies
+  are NOT screened - only arguments the system executes. `/v1/verify`
+  remains advisory for document-grounded outputs.
