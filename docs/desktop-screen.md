@@ -220,3 +220,25 @@ real dispatch (`_desktop_output_block`).
 - Design boundary (owner decision 2026-11-14, P3): chat PROSE replies
   are NOT screened - only arguments the system executes. `/v1/verify`
   remains advisory for document-grounded outputs.
+
+### Cycle 2 r2 (review findings)
+
+- F2 (delta): >1 MiB argument dumps are now HELD, never silently
+  truncated ("too large to screen in the blocking window" notice;
+  `_DESKTOP_OUTPUT_MAX_ARG_CHARS`).
+- F1 (inherited from the PR #17 catch-up): `hermes_state.
+  _default_db_path` was removed upstream, which made scope-by-row
+  dead code (ImportError; the process flag was the only scope).
+  `_state_db_path` now resolves through `persistence_assembly.
+  profile_scope` with a `get_hermes_home` fallback - all seams'
+  row-authoritative scope restored.
+- Budget exhaustion on very large benign args still holds
+  (fail-closed) - intended: every character judged or held.
+- Out-of-loop dispatch surfaces (execute_code RPC, session kernel,
+  MCP bridge, plugin dispatch_tool, connector sub-dispatch) remain
+  ungated by this cycle - carry-forward list for a future cycle.
+- Review 2-r2 N1 fixed: the oversize hold honours the SAME
+  enabled/scope rules as the screen (`desktop_screen_enabled()` +
+  `session_in_scope`) - a >1 MiB call on a non-gated surface
+  (whatsapp, cli, screen-off) proceeds untouched; inside a gated
+  desktop session it is held. No bypass either way.
