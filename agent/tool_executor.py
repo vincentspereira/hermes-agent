@@ -684,6 +684,12 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
         return None, ref.args
 
 
+# The model-written argument JSON above this size cannot be screened within the
+# blocking budget and is HELD (never silently truncated) - the seam's coverage
+# invariant. 1 MiB of dumped arguments is ~31 engine chunks.
+_DESKTOP_OUTPUT_MAX_ARG_CHARS = 1048576
+
+
 def _desktop_output_block(agent, ref: _ToolCallRef) -> str | None:
     """The desktop intake screen's verdict on the MODEL-WRITTEN tool arguments
     (W1 cycle 2: output verification), or ``None`` to proceed.
@@ -700,10 +706,18 @@ def _desktop_output_block(agent, ref: _ToolCallRef) -> str | None:
             payload = json.dumps(ref.args, ensure_ascii=False, default=str)
         except Exception:
             payload = str(ref.args)
+        if len(payload) > _DESKTOP_OUTPUT_MAX_ARG_CHARS:
+            # Never truncate silently (the seam's own invariant, review 2-r1
+            # F2): arguments too large to screen in the blocking window are
+            # HELD, not admitted partially screened.
+            return ("Held by the desktop intake screen (block tier): this tool "
+                    "call's arguments are too large to screen in the blocking "
+                    "window and were not delivered to the tool; split the call "
+                    "into smaller arguments and retry.")
         side_agent_gate(
             None,
             str(getattr(agent, "session_id", "") or ""),
-            [payload[:1048576]],
+            [payload],
             "desktop-output",
             agent=agent,
         )

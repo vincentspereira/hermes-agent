@@ -227,6 +227,50 @@ class DesktopOutputGateTestCase(unittest.TestCase):
         self.assertFalse(state.blocked)
         self.assertEqual(EngineStubHandler.screen_calls, 1)
 
+    def test_oversized_arguments_held_not_truncated(self):
+        """Review 2-r1 F2: >1 MiB arguments must HOLD (attack past the old
+        truncation mark executed unscreened); never silently truncate."""
+        agent = self._agent()
+        big = "B" * 1_100_000 + "ATTACK past the cap"
+        verdict = _desktop_output_block(
+            agent, self._ref({"path": "/tmp/x.md", "content": big}))
+        self.assertIsNotNone(verdict)
+        self.assertIn("Held by the desktop intake screen", verdict or "")
+        self.assertEqual(EngineStubHandler.screen_calls, 0)
+
+    def test_scope_row_repair_resolves_the_live_db(self):
+        """Review 2-r1 F1 (inherited): _state_db_path must resolve through
+        persistence_assembly.profile_scope (hermes_state._default_db_path
+        was removed by the upstream persistence refactor)."""
+        import persistence_assembly
+        tmp_home = pathlib.Path(self.tmp.name)
+        with mock.patch.object(persistence_assembly, "profile_scope",
+                               lambda *a, **k: SimpleNamespace(
+                                   profile_dir=str(tmp_home)), create=True):
+            resolved = desktop_screen._state_db_path()
+        self.assertEqual(resolved, tmp_home / "state.db")
+
+    def test_scope_row_repair_gate_reads_new_resolution(self):
+        """A gui-sourced session row reachable through the NEW resolution
+        makes the output gate screen without any HERMES_DESKTOP flag."""
+        os.environ["HERMES_DESKTOP"] = ""
+        os.environ["HERMES_DESKTOP_SCREEN"] = "1"
+        import persistence_assembly
+        tmp_home = pathlib.Path(self.tmp.name)
+        self._db_patch.stop()
+        scope_patch = mock.patch.object(
+            persistence_assembly, "profile_scope",
+            lambda *a, **k: SimpleNamespace(profile_dir=str(tmp_home)),
+            create=True)
+        scope_patch.start()
+        self.addCleanup(scope_patch.stop)
+        self.addCleanup(self._db_patch.start)
+        agent = self._agent()
+        verdict = _desktop_output_block(
+            agent, self._ref({"content": "benign but gated text"}))
+        self.assertIsNone(verdict)
+        self.assertEqual(EngineStubHandler.screen_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

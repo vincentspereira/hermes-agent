@@ -434,9 +434,18 @@ async def authority_gate(authority, subject, session_id, payload, *,
 def _state_db_path() -> Path:
     """The default profile state DB at CALL time (runtime HERMES_HOME
     redirects honoured). Isolated for tests and for the serve path's
-    read-only scope lookup."""
-    from hermes_state import _default_db_path
-    return _default_db_path()
+    read-only scope lookup. (Cycle 2 r2: ``hermes_state._default_db_path``
+    was removed by the upstream persistence refactor (be3d6affc8, carried
+    by the PR #17 catch-up) - the ImportError made scope-by-row dead code
+    and left the process flag as the only scope. Resolve through
+    ``persistence_assembly.profile_scope``, the replacement, with a
+    ``get_hermes_home`` fallback.)"""
+    try:
+        from persistence_assembly import profile_scope
+        return Path(profile_scope().profile_dir) / "state.db"
+    except Exception:
+        from hermes_constants import get_hermes_home
+        return get_hermes_home() / "state.db"
 
 
 def _source_from_store(db, session_id: str) -> str | None:
