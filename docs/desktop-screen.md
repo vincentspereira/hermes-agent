@@ -242,3 +242,23 @@ real dispatch (`_desktop_output_block`).
   `session_in_scope`) - a >1 MiB call on a non-gated surface
   (whatsapp, cli, screen-off) proceeds untouched; inside a gated
   desktop session it is held. No bypass either way.
+
+## Cycle 3 (fetch-scan, W1)
+
+Tool results from EXTERNAL sources (web_search, web_extract,
+browser_cdp) are screened BEFORE entering the model context - a hostile
+page can plant instructions a later turn acts on. The gate sits in
+`_commit_tool_result` (`agent/tool_executor.py`), the single choke
+where a tool result becomes a context message, and calls
+`_fetch_scan_withhold`:
+
+- Subject: `desktop-fetch`; scans the first MAX_TEXT_CHARS of the
+  result; scope/flags/budget/logging identical to every seam
+  (fail-open on engine errors - the fetch already ran; this protects
+  the CONTEXT, not the action). Every skip writes a reason-only log
+  record (no_text / disabled / out_of_scope).
+- A block withholds the WHOLE result behind a fixed marker (the
+  hostile tail must not slip in behind a screened head); the commit
+  marks it as an error result.
+- Non-fetch tools are unscreened at commit (terminal output, file
+  reads, delegation results are cycle 5 / carry-forward scope).
