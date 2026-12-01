@@ -1154,6 +1154,63 @@ def _emit_tool_complete_and_risk(agent, ref: _ToolCallRef, result, risk_metadata
         )
 
 
+# Tools whose results carry EXTERNAL text into the model context (cycle 3
+# fetch-scan): a hostile page can plant instructions that a later turn acts
+# on. Their results are screened before entering context; every other tool's
+# results are out of this cycle's scope.
+_FETCH_SCAN_TOOLS = frozenset({"web_search", "web_extract", "browser_cdp"})
+
+_FETCH_SCAN_WITHHOLD_MARKER = (
+    "[Content withheld by the desktop fetch screen (block tier): the fetched "
+    "material matched the injection/abuse guardrail battery and was not "
+    "delivered into the conversation. See ~/.hermes/logs/desktop-screen.log.]"
+)
+
+
+def _fetch_scan_withhold(agent, ref: _ToolCallRef, function_result) -> str | None:
+    """W1 cycle 3 (fetch-scan): the desktop intake screen's verdict on an
+    EXTERNAL tool result (web/fetch content) before it enters the model
+    context, or ``None`` to commit unchanged.
+
+    Scope/flags identical to every seam (desktop-scoped sessions, env-gated,
+    fail-open on engine errors - the fetch already ran; this protects the
+    CONTEXT, not the action). Oversized results scan the first
+    ``MAX_TEXT_CHARS`` characters; a block withholds the WHOLE result (the
+    hostile tail must not slip in behind a screened head).
+    """
+    try:
+        skip: str | None = None
+        if not isinstance(function_result, str) or not function_result.strip():
+            skip = "no_text"
+        from gateway.desktop_screen import (MAX_TEXT_CHARS, _log,
+                                            desktop_screen_enabled,
+                                            session_in_scope, side_agent_gate)
+        if skip is None and not desktop_screen_enabled():
+            skip = "disabled"
+        if skip is None and not session_in_scope(
+                None, str(getattr(agent, "session_id", "") or "")):
+            skip = "out_of_scope"
+        if skip is not None:
+            _log({"subject": "desktop-fetch",
+                  "session": str(getattr(agent, "session_id", "") or ""),
+                  "tier": f"skipped_{skip}"})
+            return None
+        head = function_result[:MAX_TEXT_CHARS]
+        side_agent_gate(
+            None,
+            str(getattr(agent, "session_id", "") or ""),
+            [head],
+            "desktop-fetch",
+            agent=agent,
+        )
+        return None
+    except Exception as exc:
+        notice = getattr(exc, "wire_message", None)
+        if getattr(exc, "reason", "") == "desktop_screen_hold" and notice:
+            return _FETCH_SCAN_WITHHOLD_MARKER
+        return None  # fail-open: the fetch already ran
+
+
 def _commit_tool_result(
     agent,
     messages: list,
@@ -1180,6 +1237,14 @@ def _commit_tool_result(
     pre-persist content for UI previews) or ``None`` when the flush failed (stop the batch).
     """
     function_name, function_args, tool_call_id, effective_task_id = ref.name, ref.args, ref.call_id, ref.task_id
+    # W1 cycle 3 (fetch-scan): external tool results are screened BEFORE any
+    # observation/commit so hostile fetched content never enters the model
+    # context (the fetch itself already ran; this protects the conversation).
+    if function_name in _FETCH_SCAN_TOOLS and not blocked:
+        withheld = _fetch_scan_withhold(agent, ref, function_result)
+        if withheld is not None:
+            function_result = withheld
+            is_error = True
     from hermes_cli.observability.shared_metrics_harness import observe_tool_outcome
 
     observe_tool_outcome(agent, function_name, is_error)
