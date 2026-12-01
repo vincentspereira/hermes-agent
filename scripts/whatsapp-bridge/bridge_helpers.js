@@ -768,6 +768,24 @@ export function createVersionResolver(fetchVersionFn, {
   };
 }
 
+/**
+ * Prefer a primary version fetcher (e.g., live WhatsApp Web sw.js) and fall
+ * back when it throws or reports a non-latest/missing version.
+ */
+export function createFallbackVersionFetcher(primaryFn, fallbackFn) {
+  return async function fetchVersionWithFallback() {
+    try {
+      const result = await primaryFn();
+      if (result?.version && result.isLatest !== false) {
+        return result;
+      }
+    } catch {
+      // Fall through to fallbackFn.
+    }
+    return await fallbackFn();
+  };
+}
+
 const pad = (value, width = 2) => String(value).padStart(width, '0');
 
 /** `2026-09-28 13:18:46,062` in local time: the asctime shape every file in logs/ uses. */
