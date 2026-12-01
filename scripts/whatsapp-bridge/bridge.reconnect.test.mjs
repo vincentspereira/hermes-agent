@@ -16,6 +16,7 @@
 import { strict as assert } from 'node:assert';
 
 import {
+  createFallbackVersionFetcher,
   createReconnectScheduler,
   createVersionResolver,
 } from './bridge_helpers.js';
@@ -128,6 +129,50 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(await resolveVersion(), [2, 3000, 42]);
   assert.equal(logs.length, 1);
   assert.match(logs[0], /network down/);
+}
+
+// -- createFallbackVersionFetcher -----------------------------------------
+
+// Returns primary result without calling fallback when primary reports isLatest !== false.
+{
+  let fallbackCalls = 0;
+  const fetchVersion = createFallbackVersionFetcher(
+    async () => ({ version: [2, 3000, 200], isLatest: true }),
+    async () => {
+      fallbackCalls += 1;
+      return { version: [2, 3000, 100], isLatest: true };
+    },
+  );
+  assert.deepEqual(await fetchVersion(), { version: [2, 3000, 200], isLatest: true });
+  assert.equal(fallbackCalls, 0);
+}
+
+// Falls back when primary returns isLatest: false.
+{
+  let fallbackCalls = 0;
+  const fetchVersion = createFallbackVersionFetcher(
+    async () => ({ version: [2, 3000, 100], isLatest: false }),
+    async () => {
+      fallbackCalls += 1;
+      return { version: [2, 3000, 250], isLatest: true };
+    },
+  );
+  assert.deepEqual(await fetchVersion(), { version: [2, 3000, 250], isLatest: true });
+  assert.equal(fallbackCalls, 1);
+}
+
+// Falls back when primary rejects.
+{
+  let fallbackCalls = 0;
+  const fetchVersion = createFallbackVersionFetcher(
+    async () => { throw new Error('sw.js unreachable'); },
+    async () => {
+      fallbackCalls += 1;
+      return { version: [2, 3000, 300], isLatest: true };
+    },
+  );
+  assert.deepEqual(await fetchVersion(), { version: [2, 3000, 300], isLatest: true });
+  assert.equal(fallbackCalls, 1);
 }
 
 console.log('bridge.reconnect.test.mjs: all assertions passed');
