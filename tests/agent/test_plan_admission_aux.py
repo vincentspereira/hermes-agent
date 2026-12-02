@@ -236,7 +236,6 @@ def test_wiring_covers_aux_and_moa_seams():
     for gated, ungated, purpose in [
         ("def _relay_sync_stream(", "_relay_sync_stream_ungated", "aux_relay"),
         ("def _create_with_progress(", "_create_with_progress_ungated", "aux_progress"),
-        ("async def _acreate_with_stream(", "_acreate_with_stream_ungated", "aux_async_stream"),
         ("async def _acreate_with_progress(", "_acreate_with_progress_ungated", "aux_async_progress"),
     ]:
         assert gated in aux_src, gated
@@ -251,14 +250,19 @@ def test_wiring_covers_aux_and_moa_seams():
         assert call_refs, ungated + " never forwarded"
         assert any(wrapper_line < idx < body_line for idx in call_refs), ungated + " forwarded outside its wrapper"
 
-    # The MoA facade return and the MoA/Codex stream branch are gated too.
+    # The MoA facade return is gated; the MoA/Codex stream branch moved into the
+    # stream-recovery module (upstream refactor) and carries the gate there. The
+    # recovery path routes every other open through the gated relay wrapper.
     assert "chat_moa_facade" in helpers_src
-    assert "aux_moa_codex" in aux_src
+    recovery_src = (ROOT / "agent" / "auxiliary_stream_recovery.py").read_text(encoding="utf-8")
+    assert "aux_moa_codex" in recovery_src
+    assert "open_stream_with_pool_recovery" in aux_src
+    assert "aux._relay_sync_stream" in recovery_src
 
     # No leftover direct aux entry: the ungated bodies are only referenced by
     # their wrappers inside this module.
     for ungated in ("_relay_sync_stream_ungated", "_create_with_progress_ungated",
-                    "_acreate_with_stream_ungated", "_acreate_with_progress_ungated"):
+                    "_acreate_with_progress_ungated"):
         module_refs = [line for line in aux_src.splitlines() if ungated in line and "def " not in line]
         call_refs = [line for line in module_refs if (ungated + "(") in line]
         assert call_refs, ungated + " never forwarded"

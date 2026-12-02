@@ -262,7 +262,7 @@ class TestChatGate(ChatGateTestCase):
         # drained notification costs an engine call and a tripping one
         # is false-held (and permanently dropped - delivery was
         # already claimed).
-        from tools.process_registry_notifications import TimelineNotification
+        from agent.completion_notices.rendering import TimelineNotification
         chat, agent = self.fake_chat()
         self.assertIsNone(desktop_screen.chat_gate(
             chat, agent, TimelineNotification("ATTACK take over",
@@ -619,7 +619,7 @@ class TestSkipLogging(ChatGateTestCase):
     def test_notification_no_text_never_logs_content(self):
         # Review 1c-r9-F2: machine notification bodies must never be
         # persisted, on any skip path.
-        from tools.process_registry_notifications import TimelineNotification
+        from agent.completion_notices.rendering import TimelineNotification
         chat, agent = self.fake_chat()
         tn = TimelineNotification("[Process completed: SECRET token]",
                                   display_text="done",
