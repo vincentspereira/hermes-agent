@@ -89,6 +89,7 @@ _READ_ONLY_IOERR_RETRY_ATTEMPTS, _READ_ONLY_IOERR_RETRY_BACKOFF_S = 3, 0.05
 # connection's 1 s timeout exists for writes (they retry at application level) and starved readers
 # into "database is locked" (dashboard 503s, `hermes sessions list` crashes) under a busy gateway.
 _READ_BUSY_TIMEOUT_S = 5.0
+_VERIFIED_READ_ONLY_SCHEMAS: dict[str, tuple[int, int, int]] = {}
 
 
 # Live-DB guard knobs live HERE (not in ``_state.guard``): the hermetic conftest monkeypatches
@@ -464,8 +465,20 @@ class StoreHolder:
                 self._conn = conn = self._connect_read_only(timeout=self._read_busy_timeout_s)
                 try:
                     apply_database_pragmas(conn, db_label="state.db")
-                    if self._check_drift and (drift := declared_schema_drift(conn, self.db_path.parent)):
-                        raise DeclarativeDrift(drift)
+                    if self._check_drift:
+                        schema_key = None
+                        try:
+                            st = self.db_path.stat()
+                            sv_row = conn.execute("PRAGMA schema_version").fetchone()
+                            schema_key = (st.st_dev, st.st_ino, int(sv_row[0])) if sv_row else None
+                        except (OSError, sqlite3.Error):
+                            schema_key = None
+                        db_key = str(self.db_path)
+                        if schema_key is None or _VERIFIED_READ_ONLY_SCHEMAS.get(db_key) != schema_key:
+                            if drift := declared_schema_drift(conn, self.db_path.parent):
+                                raise DeclarativeDrift(drift)
+                            if schema_key is not None:
+                                _VERIFIED_READ_ONLY_SCHEMAS[db_key] = schema_key
                     cursor = conn.cursor()
                     self._fts_enabled = _fts_table_probe(self, cursor, "messages_fts") is True
                     if self._fts_enabled:

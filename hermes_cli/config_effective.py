@@ -81,6 +81,20 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
     if config_path is None:
         config_path = _config.get_config_path()
     path_key = str(config_path)
+    try:
+        cached = _EFFECTIVE_CACHE.get(path_key)
+        if cached is not None:
+            _, fast_sig = _config._load_config_cache_sig(config_path)
+            if fast_sig is not None:
+                n = len(fast_sig)
+                if (
+                    cached[:n] == fast_sig
+                    and all(_config._env_ref_lookup(k) == v for k, v in cached[n + 1].items())
+                    and (not fail_closed or cached[n + 2] is True)
+                ):
+                    return copy.deepcopy(cached[n])
+    except Exception:
+        pass
     with _config._CONFIG_LOCK:
         user_sig, cache_sig = _config._load_config_cache_sig(config_path)
         cached = _EFFECTIVE_CACHE.get(path_key)

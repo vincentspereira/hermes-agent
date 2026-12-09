@@ -184,6 +184,7 @@ _LAST_EXPANDED_CONFIG_BY_PATH: dict[str, Any] = {}
 _LOAD_CONFIG_CACHE: dict[str, tuple[Any, ...]] = {}
 # path -> (mtime_ns, size, ino, ctime_ns, racy digest, raw yaml dict) for read_raw_config() (no defaults merged in).
 _RAW_CONFIG_CACHE: dict[str, tuple[Any, ...]] = {}
+_LAST_GOOD_BACKUP_SIG: dict[str, tuple[Any, ...]] = {}
 
 # Env var names written to .env that aren't in OPTIONAL_ENV_VARS (managed by setup/provider
 # flows directly). Also the set reload_env() may remove from os.environ.
@@ -2151,10 +2152,12 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
                 from hermes_cli.moa_config import apply_user_moa_presets
                 apply_user_moa_presets(config, user_config)
                 # A copy of the file that just parsed is what a FRESH process falls back to when the
-                # next edit breaks the YAML (see _last_known_good_fallback). backup_config() skips
-                # byte-identical repeats and keeps a bounded count, so steady-state loads cost one stat.
-                from hermes_cli.config_backups import backup_config
-                backup_config(config_path, "good")
+                # next edit breaks the YAML (see _last_known_good_fallback). Skip calling backup_config
+                # when user_sig is unchanged (e.g. .env drift across profiles invalidating _LOAD_CONFIG_CACHE).
+                if _LAST_GOOD_BACKUP_SIG.get(path_key) != user_sig:
+                    from hermes_cli.config_backups import backup_config
+                    backup_config(config_path, "good")
+                    _LAST_GOOD_BACKUP_SIG[path_key] = user_sig
             except Exception as e:
                 lkg_copy = _last_known_good_fallback(config_path, path_key, cache_sig, e)
                 if lkg_copy is not None:
