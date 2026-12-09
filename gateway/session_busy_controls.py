@@ -216,8 +216,8 @@ async def correct(connection, ref, params, *, verb):
         # inject it) - screen at acceptance; the hold surfaces as the wire
         # error and nothing latches or delivers.
         if params['text'].strip():
-            from gateway.desktop_screen import hold_error, side_agent_gate_notice_async
-            notice = await side_agent_gate_notice_async(
+            from gateway.desktop_screen import hold_error, side_agent_gate_notice
+            notice = side_agent_gate_notice(
                 None, ref.session_id, [params['text']], 'desktop-side-steer')
             if notice:
                 raise hold_error([])
