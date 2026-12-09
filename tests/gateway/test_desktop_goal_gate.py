@@ -341,8 +341,11 @@ class SteerGateTestCase(unittest.TestCase):
         authority.sessions = {"s-steer": live}
         connection.authority = authority
         connection._typed_voice_stop = None
+        async def _with_running(_sid, _generation, apply_cb):
+            return apply_cb()
+        authority.with_running_generation_async = _with_running
         with mock.patch.object(sbc, "authorize", lambda *a, **k: None), \
-                mock.patch.object(desktop_screen, "side_agent_gate_notice_async",
+                mock.patch.object(desktop_screen, "side_agent_gate_notice",
                                   _steer_hold_notice), \
                 mock.patch.object(authority, "steer_agent") as steer_agent:
             with self.assertRaises(Exception) as ctx:
@@ -387,7 +390,9 @@ class SteerGateTestCase(unittest.TestCase):
         agent.steer.assert_called_once_with("nudge the plan")
 
 
-async def _steer_hold_notice(_authority, _sid, _texts, _subject):
+def _steer_hold_notice(_authority, _sid, _texts, _subject):
+    # The steer claim's apply() is SYNC since upstream's v1.0.0 refactor:
+    # it screens with the sync notice helper, so the fake is sync too.
     return "Held by the desktop intake screen"
 
 
