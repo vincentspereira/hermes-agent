@@ -750,10 +750,11 @@ def _bot_relay_outbox_sig():
     signal, exactly like the pairing store. See #92760, #93091.
     """
     global _bot_relay_outbox_seen
-    home = _watcher_home()
-    root = home.parent.parent if home.parent.name == "profiles" else home
+    # Local on purpose: bots.relay pulls ~55 modules (~24 ms) that importing change_watcher does not
+    # load today; after the first poll this is a sys.modules lookup.
+    from bots.relay import OUTBOX_DIR, relay_mailbox_root, relay_root
     with contextlib.suppress(OSError):
-        for entry in (root / "bot_relay" / "outbox").iterdir():
+        for entry in (relay_root(relay_mailbox_root(_watcher_home())) / OUTBOX_DIR).iterdir():
             if entry.name.endswith(".json"):
                 _bot_relay_outbox_seen = max(_bot_relay_outbox_seen, _watcher_mtime_ns(entry) or 0)
     return _bot_relay_outbox_seen or None
@@ -1008,6 +1009,9 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
         return
     _finish(changed=True)
     _change_broadcast_at[event] = finished
+    if event == "skills.changed":
+        from tui_gateway.command_discovery import note_skills_changed
+        note_skills_changed()
     with contextlib.suppress(Exception):
         _broadcast_global_event(event, payload)
 
