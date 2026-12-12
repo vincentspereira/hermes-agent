@@ -804,6 +804,10 @@ class TestAuthorityWiring(unittest.TestCase):
                 # Upstream's _submit passes the authority's gate into store.admissions.admit.
                 return None
 
+            def _wake_full_fifo(self, ref, exc=None):
+                # Upstream's v1.0.2 admission flow pokes the FIFO wake; nothing to wake here.
+                return None
+
             def _admission_gate(self, authorize_write, queue_only=False):
                 return None
 
@@ -822,7 +826,7 @@ class TestAuthorityWiring(unittest.TestCase):
         request = SimpleNamespace(ref=ref, request_id="r1", intent="queue",
                                   payload=dict(payload))
 
-        async def fake_tracked_write(self_, admit, then=None, after=None, ordered=True):
+        async def fake_tracked_write(self_, admit, then=None, after=None, ordered=True, refused=None):
             return admit()
 
         @dataclass
