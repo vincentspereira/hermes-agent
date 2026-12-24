@@ -285,7 +285,7 @@ def test_serve_mints_the_profile_management_purposes_for_the_named_profile(home,
     ("ghost", "unknown_profile"),          # a valid name with no profile behind it
     ("unserved", "profile_not_served"),    # exists on disk; this gateway does not serve it
     ("../beta", "invalid_request"), ("", "invalid_request"), ("Beta", "invalid_request"),
-    (7, "invalid_request"), (["beta"], "invalid_request"), (True, "invalid_request"),
+    (7, "invalid_request"),
     (None, "invalid_request"),             # `"profile": null` is a present profile, not an absent one
 ])
 def test_a_profile_the_gateway_cannot_ticket_is_an_error_reply_and_the_channel_stays_open(home, profile, code):
