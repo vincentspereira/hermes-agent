@@ -14,7 +14,9 @@ Bodies are rebound onto server.py's globals (method_ctx.bind_module) and referen
 """
 
 import logging
+import os
 import threading
+import time
 import weakref
 
 from .method_ctx import HandlerRegistry, bind_module
@@ -26,22 +28,58 @@ _profile_scoped = _registry.profile_scoped
 
 _DISPLAY_ERR = 5300
 _lease_listener_installed = threading.Event()
+# display_status_fast_cache: cache idle Bot Desktop status snapshots briefly so
+# multi-profile roster/open bursts don't repeat placement/binary/memory probes.
+_DISPLAY_STATUS_CACHE_LOCK = threading.Lock()
+_DISPLAY_STATUS_TTL_S = 3.0
+_DISPLAY_STATUS_CACHE: dict[str, tuple[float, tuple, dict]] = {}
+
+
+def _invalidate_display_status_cache(profile_key: str | None = None) -> None:
+    with _DISPLAY_STATUS_CACHE_LOCK:
+        if profile_key is None:
+            _DISPLAY_STATUS_CACHE.clear()
+        else:
+            _DISPLAY_STATUS_CACHE.pop(profile_key, None)
+
+
+def _launcher_pid_stamp(runtime_mod) -> tuple | None:
+    pid_path = runtime_mod.state_dir() / "launcher.pid"
+    try:
+        st = os.stat(pid_path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ("err",)
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 def _display_snapshot() -> dict:
     from hermes_constants import hermes_home_key
-    from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
+    from bots.desktop import lease as _bd_lease, runtime as _bd_runtime
+    profile_key = hermes_home_key()
+    lease_view = _bd_lease.public_view(_bd_lease.get())
+    key = (_launcher_pid_stamp(_bd_runtime), id(_bd_runtime.status), lease_view.get("epoch"), lease_view.get("holder"))
+    with _DISPLAY_STATUS_CACHE_LOCK:
+        cached = _DISPLAY_STATUS_CACHE.get(profile_key)
+        if cached is not None and cached[1] == key and (time.monotonic() - cached[0]) < _DISPLAY_STATUS_TTL_S:
+            return {**cached[2], "lease": lease_view}
     st = _bd_runtime.status()
-    return {**st.as_dict(), "lease": _bd_lease.public_view(_bd_lease.get()), "profile_key": hermes_home_key()}
+    snap = {**st.as_dict(), "lease": lease_view, "profile_key": profile_key}
+    if not snap.get("running"):
+        with _DISPLAY_STATUS_CACHE_LOCK:
+            _DISPLAY_STATUS_CACHE[profile_key] = (time.monotonic(), key, dict(snap))
+    return snap
 
 
 def _install_lease_listener() -> None:
     """Once per process: broadcast every lease change to all connected clients."""
     if _lease_listener_installed.is_set():
         return
-    from tools.bot_desktop import lease as _bd_lease
+    from bots.desktop import lease as _bd_lease
 
     def _on_change(profile_key: str, lease) -> None:
+        _invalidate_display_status_cache(profile_key)
         _broadcast_global_event("display.lease", {"profile_key": profile_key, "lease": _bd_lease.public_view(lease)})
     _bd_lease.on_change(_on_change)
     _lease_listener_installed.set()  # only once the subscription exists, or a failed import would silence every client
@@ -65,11 +103,11 @@ def _(rid, params: dict) -> dict:
     the lease moved DURING the grab: a takeover racing the framebuffer read means the frame may
     already be the human's session, so it is dropped rather than shipped to every client."""
     try:
-        from tools.bot_desktop import lease as _bd_lease
+        from bots.desktop import lease as _bd_lease
         before = _bd_lease.get()
         if before.holder == _bd_lease.HUMAN:
             return _ok(rid, {"data_url": None, "suppressed": "human_has_control"})
-        from tools.bot_desktop.thumbnail import thumbnail_data_url
+        from bots.desktop.thumbnail import thumbnail_data_url
         data_url = thumbnail_data_url()
         if _bd_lease.get().epoch != before.epoch:
             return _ok(rid, {"data_url": None, "suppressed": "human_has_control"})
@@ -82,9 +120,10 @@ def _(rid, params: dict) -> dict:
 @_profile_scoped
 def _(rid, params: dict) -> dict:
     _install_lease_listener()
-    from tools.bot_desktop import runtime as _bd_runtime
+    from bots.desktop import runtime as _bd_runtime
     try:
         _bd_runtime.start()
+        _invalidate_display_status_cache()
         return _ok(rid, _display_snapshot())
     except Exception as e:
         return _err(rid, _DISPLAY_ERR, str(e))
@@ -95,7 +134,7 @@ def _(rid, params: dict) -> dict:
 def _(rid, params: dict) -> dict:
     """Stopping kills the screen under whoever is on it, so it obeys the same rule as a bare
     display.lease.release: refused while a human holds unless the caller says ``force``."""
-    from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
+    from bots.desktop import lease as _bd_lease, runtime as _bd_runtime
     force = bool(params.get("force"))
     # Refusal and release are ONE lease transition: a takeover landing between a separate human_holds()
     # check and the release would be acknowledged to the human and then silently revoked here.
@@ -104,6 +143,7 @@ def _(rid, params: dict) -> dict:
                     data={"code": "viewer_mismatch"})
     try:
         stopped = _bd_runtime.stop()
+        _invalidate_display_status_cache()
         return _ok(rid, {**_display_snapshot(), "stopped": stopped})
     except Exception as e:
         return _err(rid, _DISPLAY_ERR, str(e))
@@ -155,7 +195,7 @@ def _(rid, params: dict) -> dict:
     from hermes_constants import get_hermes_home
     from hermes_cli.dashboard_auth.ws_tickets import mint_ticket
     from hermes_cli.web_session_sockets import admission_of
-    from tools.bot_desktop import runtime as _bd_runtime
+    from bots.desktop import runtime as _bd_runtime
     try:
         # The bridge dials either the host RFB socket or the sandbox relay; neither exists before start.
         if _bd_runtime.rfb_socket_path() is None and not _bd_runtime.sandbox_screen_running():
@@ -193,7 +233,8 @@ def _(rid, params: dict) -> dict:
     """Start the package install in the background; the renderer follows ``display.install.log`` /
     ``display.install.done``. Refused while one is already running for this profile."""
     from hermes_constants import hermes_home_key
-    from tools.bot_desktop import install as _bd_install, runtime as _bd_runtime
+    from bots.desktop import install as _bd_install, runtime as _bd_runtime
+    from tui_gateway.transport import current_transport
     if not _bd_runtime.is_supported_host():
         return _err(rid, _DISPLAY_ERR, "Bot Desktop runs on Linux gateway hosts only")
     if _bd_runtime.in_sandbox():
@@ -203,12 +244,13 @@ def _(rid, params: dict) -> dict:
     if _bd_runtime.install_command() is None:
         return _err(rid, _DISPLAY_ERR, "no supported package manager (apt-get, dnf, pacman) on this host")
     profile_key = hermes_home_key()
+    caller = current_transport()
 
     def _ask_password() -> str:
-        # App-level card, no session: it reaches the connection that clicked Install through the
-        # transport copy_context() carries below. A client-supplied session_id could route the
-        # masked password card into another window's chat, so none is accepted.
-        return _ask("display.install.sudo", "", {"profile_key": profile_key}, timeout=300)
+        # App-level card, no session: pinned to the connection that clicked Install, so only its
+        # answer settles it (the canonical socket settles nothing else, #161877). A client-supplied
+        # session_id could route the masked password card into another window's chat, so none is accepted.
+        return _ask("display.install.sudo", "", {"profile_key": profile_key}, timeout=300, transport=caller)
 
     def _line(text: str) -> None:
         _broadcast_global_event("display.install.log", {"profile_key": profile_key, "line": text})
@@ -239,7 +281,7 @@ def _(rid, params: dict) -> dict:
 @method("display.lease.acquire")
 @_profile_scoped
 def _(rid, params: dict) -> dict:
-    from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
+    from bots.desktop import lease as _bd_lease, runtime as _bd_runtime
     viewer_id = str(params.get("viewer_id") or "").strip()
     if not viewer_id:
         return _err(rid, _DISPLAY_ERR, "viewer_id required")
@@ -250,13 +292,14 @@ def _(rid, params: dict) -> dict:
     # the human who just took it.
     _bd_runtime.touch_activity()
     lease = _bd_lease.acquire(viewer_id, reason=str(params.get("reason") or ""))
+    _invalidate_display_status_cache()
     return _ok(rid, {"lease": _bd_lease.public_view(lease)})
 
 
 @method("display.lease.release")
 @_profile_scoped
 def _(rid, params: dict) -> dict:
-    from tools.bot_desktop import lease as _bd_lease
+    from bots.desktop import lease as _bd_lease
     viewer_id = str(params.get("viewer_id") or "").strip() or None
     # lease.release(None) skips the holder check; a client that lost its viewer id must not be able to
     # yank control from whoever holds it unless it says so explicitly (force).
@@ -267,6 +310,7 @@ def _(rid, params: dict) -> dict:
     if viewer_id is None and lease.holder == _bd_lease.HUMAN:
         return _err(rid, _DISPLAY_ERR, "viewer_id required to release another viewer's lease (or pass force: true)",
                     data={"code": "viewer_mismatch"})
+    _invalidate_display_status_cache()
     return _ok(rid, {"lease": _bd_lease.public_view(lease)})
 
 

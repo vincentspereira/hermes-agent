@@ -1,116 +1,94 @@
-"""Idle-backoff behaviour of the hosted-room supervisor thread.
+"""Idle-supervisor backoff: profiles with no rooms must not poll their store flat out (#143256).
 
-A multiplexed gateway serves every profile with its own supervisor; when almost
-none of them own a room, a fixed-interval poll floods the process-wide SQLite
-read pool (the 2026-11-25 ``session.create`` stall). These tests pin the
-backoff contract: an empty pass waits longer each time (capped), any wakeup
-resets it, and a room that appears is still picked up promptly.
+On a multiplexed gateway every served profile owns a hosted-room driver thread, and each tick
+re-reads the profile's store through the bindings provider. An empty pass doubles the next recheck
+up to ``idle_poll_backoff_max_seconds``; a pass that finds rooms, or a wakeup, goes back to
+``poll_interval_seconds``. The loop runs on the test thread with a scripted wake event, so the
+requested waits are checked exactly, with no wall clock.
 """
 
 from __future__ import annotations
 
-import contextlib
-import threading
-import time
+from contextlib import contextmanager
 from pathlib import Path
 
-import persistence_assembly
-from tui_gateway.hosted_room_driver import (
-    HostedRoomBinding,
-    HostedRoomRuntime,
-)
+import pytest
 
-POLL = 0.05
-BINDING = HostedRoomBinding(room_id="room-1", gateway_id="gateway-a", authority_epoch=1)
+from persistence_assembly import open_persistence, profile_scope
+from tests.waiting import wait_until
+from tui_gateway.hosted_room_driver import HostedRoomRuntime
 
 
-class CountingRooms:
-    """A rooms provider that records when it is asked and can grow a room."""
-
-    def __init__(self) -> None:
-        self.calls: list[float] = []
-        self._rooms: list[HostedRoomBinding] = []
-        self._started = time.monotonic()
-        self._lock = threading.Lock()
-
-    def __call__(self) -> list[HostedRoomBinding]:
-        with self._lock:
-            self.calls.append(time.monotonic() - self._started)
-            return list(self._rooms)
-
-    def add_room(self) -> None:
-        with self._lock:
-            self._rooms.append(BINDING)
+class _IdleRPC:
+    """Never called: the scripted cycles route no turn; satisfies the constructor."""
 
 
-def make_runtime(provider: CountingRooms, tmp_path: Path) -> HostedRoomRuntime:
-    # Upstream moved the runtime onto the persistence store handle (db_path is gone).
-    store = persistence_assembly.open_persistence(
-        persistence_assembly.profile_scope(home=tmp_path))
-    return HostedRoomRuntime(  # type: ignore[arg-type]
-        store=store,
-        placement="profile",
-        rooms=provider,
-        rpc=object(),
-        turn_lock=contextlib.nullcontext,
-        poll_interval_seconds=POLL,
-    )
+@contextmanager
+def _idle_turn_lock(_profile: str):
+    yield
 
 
-def test_idle_passes_back_off_and_cap(tmp_path: Path) -> None:
-    rt = make_runtime(CountingRooms(), tmp_path)
-    rt._idle_cycles = 0
-    schedule = []
-    for _ in range(7):
-        rt._idle_cycles += 1
-        schedule.append(rt._idle_wait_seconds())
-    assert schedule[0] == POLL * 2
-    assert schedule[1] == POLL * 4
-    assert schedule[2] == POLL * 8
-    assert schedule[3] == POLL * 16
-    assert all(w == POLL * 16 for w in schedule[4:])  # _IDLE_WAIT_DOUBLINGS caps it
-    # with the shipped 5 s poll the cap is _IDLE_WAIT_MAX_SECONDS (60 s)
-    rt2 = make_runtime(CountingRooms(), tmp_path)
-    rt2._idle_cycles = 99
-    saved = rt2.poll_interval_seconds
-    rt2.poll_interval_seconds = 5.0
-    try:
-        assert rt2._idle_wait_seconds() == 60.0
-    finally:
-        rt2.poll_interval_seconds = saved
+class _ScriptedWake:
+    """The worker's wake event: records each requested wait and answers from ``woken``; when the
+    script runs out it stops the runtime."""
+
+    def __init__(self, runtime: HostedRoomRuntime, woken: list[bool]) -> None:
+        self.runtime, self.woken, self.waits = runtime, list(woken), []
+
+    def clear(self) -> None:
+        pass
+
+    def set(self) -> None:
+        pass
+
+    def wait(self, timeout: float) -> bool:
+        self.waits.append(timeout)
+        woke = self.woken.pop(0)
+        if not self.woken:
+            self.runtime._stop.set()
+        return woke
 
 
-def test_wakeup_resets_backoff(tmp_path: Path) -> None:
-    rt = make_runtime(CountingRooms(), tmp_path)
-    rt._idle_cycles = 12
-    assert rt._idle_wait_seconds() == POLL * 16
-    rt.wakeup()
-    assert rt._idle_cycles == 0
-    assert rt._idle_wait_seconds() == POLL
+@pytest.fixture
+def store(tmp_path: Path):
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        yield db
 
 
-def test_running_idle_loop_polls_far_less_than_fixed_interval(tmp_path: Path) -> None:
-    provider = CountingRooms()
-    rt = make_runtime(provider, tmp_path)
-    rt.start()
-    try:
-        time.sleep(2.5)
-    finally:
-        rt.stop(timeout=5)
-    # unpatched: ~2.5/POLL = 50 passes; with backoff: a handful
-    assert len(provider.calls) <= 8
+def _run_scripted(store, *, idle: list[bool], woken: list[bool], maintain=None) -> list[float]:
+    runtime = HostedRoomRuntime(
+        store=store, placement="profile", rooms=list, rpc=_IdleRPC(), turn_lock=_idle_turn_lock,
+        poll_interval_seconds=1.0, idle_poll_backoff_max_seconds=4.0, maintain=maintain)
+    passes = iter(idle)
+
+    def scripted_cycle() -> None:  # an empty pass flags itself idle, as _run_cycle does
+        runtime._idle_tick = next(passes)
+
+    runtime._run_cycle = scripted_cycle
+    wake = runtime._wake = _ScriptedWake(runtime, woken)
+    runtime._worker_loop()
+    return wake.waits
 
 
-def test_room_appearing_after_backoff_is_found_quickly(tmp_path: Path) -> None:
-    provider = CountingRooms()
-    rt = make_runtime(provider, tmp_path)
-    rt.start()
-    time.sleep(0.5)  # let it back off a few steps
-    provider.add_room()
-    deadline = time.monotonic() + 3
-    try:
-        while time.monotonic() < deadline and len(provider.calls) < 2:
-            time.sleep(0.02)
-    finally:
-        rt.stop(timeout=5)
-    assert len(provider.calls) >= 2  # the room was seen on a later pass
+def test_idle_passes_back_off_to_the_ceiling_and_a_pass_with_rooms_waits_the_base_interval(store):
+    waits = _run_scripted(store, idle=[True] * 5 + [False, True], woken=[False] * 7)
+    assert waits == [1.0, 2.0, 4.0, 4.0, 4.0, 1.0, 1.0]
+
+
+def test_owed_revoke_retries_keep_the_base_interval_on_an_empty_roster(store):
+    """A profile whose last room just went is exactly when peer-grant revokes are owed: maintenance
+    that still owes work keeps the base cadence; once it is paid, the empty passes back off."""
+    owed = iter([True, True, True, False, False, False])
+    waits = _run_scripted(store, idle=[True] * 6, woken=[False] * 6, maintain=lambda: next(owed))
+    assert waits == [1.0, 1.0, 1.0, 1.0, 2.0, 4.0]
+
+
+def test_a_wakeup_ends_the_idle_backoff_on_the_real_supervisor(store):
+    """The started supervisor's real cycle: an empty roster backs off; a wakeup resets it."""
+    runtime = HostedRoomRuntime(
+        store=store, placement="profile", rooms=list, rpc=_IdleRPC(), turn_lock=_idle_turn_lock,
+        poll_interval_seconds=1.0, idle_poll_backoff_max_seconds=4.0)
+    wake = runtime._wake = _ScriptedWake(runtime, [False, False, True, False, False])
+    runtime.start()
+    wait_until(lambda: not runtime._thread.is_alive(), timeout=10, what="the supervisor exited")
+    assert wake.waits == [1.0, 2.0, 4.0, 1.0, 2.0]

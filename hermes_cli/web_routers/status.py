@@ -6,13 +6,16 @@ Extracted from ``hermes_cli.web_server``; app state and helpers are late-bound t
 """
 
 import concurrent.futures
+import copy
 import importlib
 import logging
 import re
 import asyncio
 import os
 import sys
+import threading
 import time
+import weakref
 from fastapi import APIRouter
 from hermes_cli.web_deps import LateState, late
 from hermes_cli.web_server_gateway import _display_system_platform
@@ -25,11 +28,13 @@ from gateway.status import (
     runtime_status_heartbeat_age_s, runtime_status_is_stale)
 from gateway.status_served import local_liveness_pid
 from hermes_cli import __release_date__
-from hermes_cli.config import get_config_path, get_env_path
+from hermes_cli.browser_connect import real_profile_blocker
+from hermes_cli.config import get_config_path, get_env_path, is_managed
+from hermes_cli.config_backend import supports_file_tooling
 from hermes_cli.isolated_scope import isolated_launch_profile, scope_to_launch_profile
 from hermes_cli.version_info import get_version_info
 from hermes_constants import get_process_hermes_home, profile_name_for_home
-from hermes_cli.web_models import CuratorPause, LearningNodeRef, LearningNodeEdit, DebugShareRequest
+from hermes_cli.web_models import UNSETTABLE_CONFIG_BLOCKS, CuratorPause, LearningNodeRef, LearningNodeEdit, DebugShareRequest
 from hermes_cli.web_routers._common import config_scoped_to_thread, destructive_profile, scoped_to_thread
 from hermes_cli.web_routers.status_public import redact_status_for_unverified
 from pathlib import Path
@@ -67,6 +72,11 @@ _session_db_path_for_profile = late("_session_db_path_for_profile", "hermes_cli.
 
 
 _STATUS_ACTIVE_SESSIONS_TIMEOUT = 0.75
+# The count is a "sessions active in the last 5 min" garnish: a few seconds stale is invisible, while
+# recounting per poll rebuilds the local lineage index each time on a fresh read-only handle (#155093).
+_STATUS_ACTIVE_SESSIONS_TTL = 10.0
+_status_count_flights: dict[Path, threading.Lock] = {}  # one count in flight per state.db
+_status_counts: dict[Path, tuple[float, int]] = {}  # state.db path -> (monotonic time counted, count)
 _GATEWAY_HEALTH_ROUTE_TIMEOUT = 1.0
 _HEALTHY_PLATFORM_STATES = {"connected", "running", "ok"}
 
@@ -79,6 +89,13 @@ def _safe_call(mod, fn_name: str, default):
         return default
 
 
+def _fresh_count(db_path: Path) -> int | None:
+    cached = _status_counts.get(db_path)
+    if cached is not None and time.monotonic() - cached[0] < _STATUS_ACTIVE_SESSIONS_TTL:
+        return cached[1]
+    return None
+
+
 def _count_status_active_sessions() -> int:
     """Best-effort status garnish. Opens read-only (via the shared stale-schema heal) so
     /api/status never routinely writes to state.db while another Hermes process uses it."""
@@ -89,13 +106,31 @@ def _count_status_active_sessions() -> int:
     db_path = _session_db_path_for_profile(None)
     if not db_path.exists():
         return 0
-    store = _open_session_db_for_profile(None, read_only=True)
+    fresh = _fresh_count(db_path)
+    if fresh is not None:
+        return fresh
+    # wait_for() in _status_active_sessions cancels the await, never this worker thread: without the
+    # flight lock every poll behind a slow count starts another full count beside it (#160281).
+    flight = _status_count_flights.setdefault(db_path, threading.Lock())
+    if not flight.acquire(blocking=False):
+        stale = _status_counts.get(db_path)
+        return stale[1] if stale is not None else 0
     try:
-        sessions = store.sessions.list_sessions(SessionQuery(), SessionWindow(limit=50), compact_rows=True)
+        # A count may have finished between the read above and taking the lock.
+        fresh = _fresh_count(db_path)
+        if fresh is not None:
+            return fresh
+        store = _open_session_db_for_profile(None, read_only=True)
+        try:
+            sessions = store.sessions.list_sessions(SessionQuery(), SessionWindow(limit=50), compact_rows=True)
+        finally:
+            store.close()
         now = time.time()
-        return sum(1 for s in sessions if s.session.ended_at is None and (now - s.last_active) < 300)
+        count = sum(1 for s in sessions if s.session.ended_at is None and (now - s.last_active) < 300)
+        _status_counts[db_path] = (time.monotonic(), count)
+        return count
     finally:
-        store.close()
+        flight.release()
 
 
 async def _status_active_sessions() -> int:
@@ -403,7 +438,20 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> di
         "gateway_shared_with": [str(p) for p in shared_with] if isinstance(shared_with, list) else None}
 
 
-def _auth_gate_status() -> dict[str, Any]:
+def _auth_registrations() -> dict[str, Any]:
+    """One read of the dashboard-auth registry as ``{registry key: provider}``, in registration
+    order. Both status projections (``auth_providers`` and ``auth_provider_issuers``) come from this
+    single snapshot, keyed by the name ``get_provider`` dispatches on, never by re-reading
+    ``provider.name``: a provider whose name later reports another provider's must not appear twice
+    in one field and under its own key in the other."""
+    try:
+        from hermes_cli.dashboard_auth.registry import list_provider_entries
+        return {entry.name: entry.provider for entry in list_provider_entries()}
+    except Exception:  # health: allow BLE001 -- early startup: the registry is not importable yet
+        return {}
+
+
+def _auth_gate_status(registrations: dict[str, Any]) -> dict[str, Any]:
     """Dashboard auth gate readout: gate engaged, registered providers, and the RFC 8252
     native-app capability advertisement ``auth_flows`` the desktop reads to pick the
     system-browser + loopback + PKCE flow over the embedded-webview cookie flow. "cookie" is
@@ -417,11 +465,9 @@ def _auth_gate_status() -> dict[str, Any]:
     auth_flows: list[str] = []
     peer_access = 0
     try:
-        from hermes_cli.dashboard_auth import (
-            list_interactive_providers as _list_interactive_providers,
-            list_providers as _list_providers)
+        from hermes_cli.dashboard_auth import list_interactive_providers as _list_interactive_providers
         from hermes_cli.dashboard_auth.peer_pass import peer_access_contract
-        auth_providers = [p.name for p in _list_providers()]
+        auth_providers = list(registrations)
         peer_access = peer_access_contract()
         if auth_required:
             auth_flows.append("cookie")
@@ -432,6 +478,37 @@ def _auth_gate_status() -> dict[str, Any]:
         pass
     return {"auth_required": auth_required, "auth_providers": auth_providers,
             "auth_flows": auth_flows, "peer_access": peer_access}
+
+
+def _provider_issuer_id(key: str, provider) -> Optional[str]:
+    """``provider.issuer_id`` read once; a plugin property that raises reports None rather than
+    failing the public status probe."""
+    try:
+        issuer_id = provider.issuer_id
+    except Exception:  # health: allow BLE001 -- a plugin property must not fail the public probe
+        _log.debug("issuer_id of dashboard auth provider %r failed", key, exc_info=True)
+        return None
+    return issuer_id if isinstance(issuer_id, str) and issuer_id else None
+
+
+def _loopback_gate_snapshot(request: Optional[Request], registrations: dict[str, Any]) -> dict[str, Any]:
+    """What a supervisor on this machine needs to confirm the gate it relies on: the address this
+    listener bound (``bound_host``) and each registered provider's public ``issuer_id`` (the Nous
+    provider's effective client id). Only for a direct local connection
+    (``is_direct_loopback_request``): a tunnel's callers arrive with the public Host or with
+    forwarding headers. A local proxy that rewrites Host and strips those headers still passes,
+    which is acceptable only because both values are public. Empty for any other caller.
+
+    Issuers are keyed like ``auth_providers``, from the same ``_auth_registrations`` snapshot: a
+    provider whose name later reports another provider's must not overwrite that provider's issuer."""
+    from hermes_cli.web_server_boundary import is_direct_loopback_request
+
+    if request is None or not is_direct_loopback_request(request):
+        return {}
+    bound_host = getattr(request.app.state, "bound_host", None)
+    return {"bound_host": bound_host if isinstance(bound_host, str) and bound_host else None,
+            "auth_provider_issuers": {key: _provider_issuer_id(key, provider)
+                                      for key, provider in registrations.items()}}
 
 
 def _nous_session_validity() -> str:
@@ -561,7 +638,7 @@ def _fts_rebuild_status() -> Optional[dict[str, Any]]:
 #: the profile list there without a session (#60585).
 _WEBAPP_SIGNED_OUT_STATUS_KEYS = frozenset({
     "version", "release_date", "gateway_running", "gateway_state", "overall", "components",
-    "auth_required", "auth_providers", "auth_flows"})
+    "auth_required", "auth_providers", "auth_flows", "bound_host", "auth_provider_issuers"})
 
 
 async def _status_caller_verified(request: Request) -> bool:
@@ -588,25 +665,45 @@ def _webapp_caller_signed_out(request: Request, verified: bool) -> bool:
             and bool(getattr(request.app.state, "auth_required", False)))
 
 
-@router.get("/api/status")
-async def get_status(profile: Optional[str] = None,
-                     request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
-    """Public machine-level liveness probe (``PUBLIC_API_PATHS``): version, gateway state,
-    active session count and the auth-gate shape — no bodies, no session content, no secrets.
+# status_endpoint_coalesce_cache: coalesce concurrent /api/status polls and cache
+# responses for 2s keyed by profile, auth state, file stamps, and dependency ids so
+# Desktop reconnect bursts cannot saturate port 9120 and trigger primary re-attach.
+_STATUS_CACHE_TTL_S = 2.0
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+_STATUS_PENDING: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[Any, ...], asyncio.Task]] = weakref.WeakKeyDictionary()
 
-    ``?profile=`` (dashboard management switcher) uses the config-only contextvar scope, NOT
-    _profile_scope: this handler awaits the remote health probe, and _profile_scope holds a
-    process-wide lock that must never be held across an await.
-    """
+
+def invalidate_status_cache() -> None:
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE.clear()
+
+
+def _status_file_stamp(home: Path) -> tuple[Any, ...] | None:
+    parts: list[Any] = []
+    for candidate in (home / "config.yaml", home / "gateway_state.json"):
+        try:
+            st = os.stat(candidate)
+        except FileNotFoundError:
+            parts.append(None)
+        except OSError:
+            return None
+        else:
+            parts.append((st.st_ino, st.st_size, st.st_mtime_ns))
+    return tuple(parts)
+
+
+async def _compute_status(
+    *,
+    profile_dir: Optional[Path],
+    requested_profile: str,
+    verified: bool,
+    signed_out: bool,
+    request: Optional[Request],
+) -> dict[str, Any]:
     from hermes_cli.web_server import _GATEWAY_HEALTH_URL
-    verified = await _status_caller_verified(request)
-    signed_out = _webapp_caller_signed_out(request, verified)
     status_scope = None
-    # A signed-out caller's ``?profile=`` is ignored: an unknown name's 404 would tell it which exist.
-    requested_profile = "" if signed_out else (profile or "").strip()
-    profile_dir: Optional[Path] = None
     if requested_profile and requested_profile.lower() != "current":
-        profile_dir = _resolve_profile_dir(requested_profile)
         status_scope = _config_profile_scope(requested_profile)
         status_scope.__enter__()
 
@@ -615,7 +712,7 @@ async def get_status(profile: Optional[str] = None,
         gateway = await _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL)
         gateway_running, gateway_state = gateway["gateway_running"], gateway["gateway_state"]
 
-        # Topology (cached, TTL 10s) is fetched before the platform rollup so per-profile
+        # Topology (cached, TTL 30s) is fetched before the platform rollup so per-profile
         # gateway failures fold into the machine-level view (see
         # _merge_profile_gateway_platforms); a ``?profile=`` request is left unmerged.
         topology = await run_in_threadpool(_collect_profile_gateway_topology_cached)
@@ -632,12 +729,18 @@ async def get_status(profile: Optional[str] = None,
         # Off-loop: on a cold Windows install the first import of hermes_cli.gateway blocks
         # 15-30s (.pyc compilation + Defender), exceeding the desktop handshake's 15s timeout.
         restart_drain_timeout = await run_in_threadpool(_resolve_restart_drain_timeout)
-        auth = _auth_gate_status()
+        auth_registrations = _auth_registrations()
+        auth = _auth_gate_status(auth_registrations)
 
         status = {
             "version": local["version"], "release_date": __release_date__,
             # `hermes import --keep-host` and /api/ops/transfer/*: a client checks it before a transfer.
             "import_keep_host": 1,
+            # One import at a time, action ids with request keys, per-import status and undo
+            # ordering (web_routers/import_ops.py).
+            "import_operations": 1,
+            # /api/ops/transfer/profiles: a computer's agents added beside this machine's own.
+            "profile_import": 1,
             "config_version": local["config_version"], "latest_config_version": local["latest_config_version"],
             "can_update_hermes": local["can_update_hermes"],
             "gateway_running": gateway_running, "gateway_state": gateway_state,
@@ -656,7 +759,8 @@ async def get_status(profile: Optional[str] = None,
             "gateway_drainable": derive_gateway_drainable(
                 gateway_running=gateway_running, gateway_state=gateway_state),
             "restart_drain_timeout": restart_drain_timeout, "active_sessions": active_sessions,
-            **auth, "nous_session_valid": local["nous_session_valid"]}
+            **auth, "nous_session_valid": local["nous_session_valid"],
+            **_loopback_gate_snapshot(request, auth_registrations)}
 
         # Stable per-install identity (first call may touch disk). Omitted (not null) when
         # unpersistable so older-client behavior and the no-identity fallback stay identical.
@@ -664,9 +768,46 @@ async def get_status(profile: Optional[str] = None,
         if install_id:
             status["install_id"] = install_id
 
-        # Advisory only. Expose no paths or process identities on this public probe.
-        from hermes_cli.shared_profile_warning import shared_profile_warning
-        status["shared_profile_warning"] = bool(await run_in_threadpool(shared_profile_warning))
+        # Config blocks whose entries PUT /api/config can remove (`unset`); absent on an older backend,
+        # where a client must not offer the removal (the merge would keep the entry). None on a
+        # package-managed install, whose config.yaml PUT /api/config refuses to write.
+        status["config_unset"] = [] if is_managed() else [".".join(block) for block in UNSETTABLE_CONFIG_BLOCKS]
+
+        # Whether browser.use_real_profile can work here (a supported default Chromium is installed
+        # and has a profile), and if not why; false on a headless host such as a cloud agent.
+        # Host detail, so verified only.
+        if verified:
+            # False on a backend with no config.yaml (Remote Config): backup/import, which copy that
+            # file, refuse there, so a client disables them up front instead of failing mid-run.
+            # The backend shape is deployment detail, and every client that reads it is signed in.
+            status["config_file_tooling"] = supports_file_tooling()
+            blocker = await run_in_threadpool(real_profile_blocker)
+            status["real_browser_profile"] = blocker is None
+            if blocker:
+                status["real_browser_profile_blocker"] = blocker
+            # Server-backed File Browser rename (POST /api/fs/rename): clients check this before
+            # enabling inline rename so older gateways and unsupported sandboxes keep the F2 guard.
+            terminal_cfg = await run_in_threadpool(lambda: dict(load_config().get("terminal") or {}))
+            backend_kind = str(terminal_cfg.get("backend") or "local").strip().lower()
+            if backend_kind == "local":
+                status["fs_rename"] = True
+            elif backend_kind == "ssh":
+                from hermes_cli.ssh_workspace_fs import probe_ssh_rename_support_nonblocking
+                from hermes_cli.web_routers.files import resolve_ssh_terminal_config
+
+                ssh_profile_key, ssh_terminal = await run_in_threadpool(
+                    resolve_ssh_terminal_config, requested_profile or None
+                )
+                ssh_rename = probe_ssh_rename_support_nonblocking(ssh_profile_key, ssh_terminal)
+                status["fs_rename"] = bool(ssh_rename)
+                if ssh_rename is None:
+                    status["fs_rename_pending"] = True
+            else:
+                status["fs_rename"] = False
+
+        # dashboard.sessions=gateway: whether chats reach the gateway, or the named reason they don't.
+        if request is not None and (relay := getattr(request.app.state, "session_relay", None)) is not None:
+            status["session_relay"] = relay.snapshot()
 
         components = await _component_health(gateway)
         status["components"] = components
@@ -715,6 +856,72 @@ async def get_status(profile: Optional[str] = None,
     finally:
         if status_scope is not None:
             status_scope.__exit__(*sys.exc_info())
+
+
+@router.get("/api/status")
+async def get_status(profile: Optional[str] = None,
+                     request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
+    """Public machine-level liveness probe (``PUBLIC_API_PATHS``): version, gateway state,
+    active session count and the auth-gate shape — no bodies, no session content, no secrets.
+
+    ``?profile=`` (dashboard management switcher) uses the config-only contextvar scope, NOT
+    _profile_scope: this handler awaits the remote health probe, and _profile_scope holds a
+    process-wide lock that must never be held across an await.
+    """
+    verified = await _status_caller_verified(request)
+    signed_out = _webapp_caller_signed_out(request, verified)
+    # A signed-out caller's ``?profile=`` is ignored: an unknown name's 404 would tell it which exist.
+    requested_profile = "" if signed_out else (profile or "").strip()
+    profile_dir: Optional[Path] = None
+    if requested_profile and requested_profile.lower() != "current":
+        profile_dir = _resolve_profile_dir(requested_profile)
+
+    effective_home = profile_dir or get_hermes_home()
+    file_stamp = _status_file_stamp(effective_home)
+    try:
+        rt = read_runtime_status(path=profile_dir / "gateway_state.json") if profile_dir else read_runtime_status()
+        rt_snap = (
+            (rt.get("gateway_state"), rt.get("desired_state"), rt.get("updated_at"),
+             rt.get("exit_reason"), rt.get("pid"))
+            if isinstance(rt, dict) else None
+        )
+    except Exception:
+        rt_snap = None
+    cache_key = (
+        str(effective_home), requested_profile, verified, signed_out,
+        bool(getattr(app.state, "auth_required", False)),
+        file_stamp, rt_snap,
+        id(_resolve_gateway_status), id(_status_local_reads), id(_collect_profile_gateway_topology_cached),
+    )
+    use_ttl = request is not None and file_stamp is not None
+    if use_ttl:
+        with _STATUS_CACHE_LOCK:
+            cached = _STATUS_CACHE.get(cache_key)
+            if cached is not None and (time.monotonic() - cached[0]) < _STATUS_CACHE_TTL_S:
+                return copy.deepcopy(cached[1])
+
+    loop = asyncio.get_running_loop()
+    pending = _STATUS_PENDING.setdefault(loop, {})
+    task = pending.get(cache_key)
+    if task is None:
+        async def _run():
+            try:
+                result = await _compute_status(
+                    profile_dir=profile_dir, requested_profile=requested_profile,
+                    verified=verified, signed_out=signed_out, request=request,
+                )
+                if use_ttl:
+                    with _STATUS_CACHE_LOCK:
+                        _STATUS_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(result))
+                return result
+            finally:
+                pending.pop(cache_key, None)
+                if not pending:
+                    _STATUS_PENDING.pop(loop, None)
+        task = loop.create_task(_run())
+        pending[cache_key] = task
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    return copy.deepcopy(await asyncio.shield(task))
 
 
 @router.get("/api/system/stats")
@@ -888,17 +1095,6 @@ async def get_portal_status(profile: Optional[str] = None):
     return await config_scoped_to_thread(profile, _get_portal_status_sync)
 
 
-@router.get("/api/cloud/agents")
-async def list_cloud_agents(org: Optional[str] = None, profile: Optional[str] = None):
-    """The signed-in Nous account's Hermes Cloud agents, for a client with no portal session of its
-    own (the Webapp's browser tab): ``hermes_cli.cloud_agents``."""
-    from hermes_cli.cloud_agents import CloudAgentsError, discover
-    try:
-        return await config_scoped_to_thread(profile, lambda: discover(org))
-    except CloudAgentsError as exc:
-        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from None
-
-
 def _feature_state(feat) -> str:
     if getattr(feat, "managed_by_nous", False):
         return "via Nous Portal"
@@ -960,33 +1156,32 @@ async def run_config_migrate(profile: Optional[str] = None):
 @router.post("/api/ops/debug-share")
 async def run_debug_share_endpoint(body: DebugShareRequest | None = None,
                                    profile: Optional[str] = None):
-    """Upload the allowlisted public debug summary (no log text; full logs only via
-    ``hermes debug share --nous``) and return the paste URL; refused (400) unless the body
-    carries ``consent: true`` from a user confirmation. Synchronous,
-    unlike the other diagnostics actions: the point is the shareable URLs, returned as a
-    structured payload the dashboard renders as copyable links."""
-    from hermes_cli.debug import build_debug_share
+    """``hermes debug share --nous`` for the System page: upload the redacted report + full logs
+    of the scoped profile to Nous-internal storage (never the public paste) and return the
+    staff-only view URL / reference id. Refused (400) unless the body carries
+    ``nous_consent: true`` from the user confirming the Nous-private notice. Redaction is not
+    client-controllable here. Synchronous: the point is the reference the user hands support."""
+    from hermes_cli.debug import share_debug_bundle_to_nous
     from hermes_cli.debug_redaction import redact_debug_support_text
     req = body or DebugShareRequest()
-    if not req.consent:
-        raise HTTPException(status_code=400,
-                            detail="Debug share requires explicit consent (consent: true)")
+    if not req.nous_consent:
+        raise HTTPException(status_code=400, detail=(
+            "Debug share sends full logs privately to the Nous team and requires explicit "
+            "consent (nous_consent: true); update the app if it still sends consent: true"))
     try:
-        result = await config_scoped_to_thread(profile, lambda: build_debug_share(
-            log_lines=max(1, min(int(req.lines), 5000)), redact=bool(req.redact)))
+        result = await config_scoped_to_thread(profile, lambda: share_debug_bundle_to_nous(
+            log_lines=max(10, min(int(req.lines), 2000)), redact=True))
     except HTTPException:
         raise  # an unknown ?profile= is the scope's 404, not a failed share
-    except RuntimeError as exc:
-        # Required summary-report upload failed (offline / paste service down).
-        error = redact_debug_support_text(exc)
-        raise HTTPException(status_code=502, detail=f"Upload failed: {error}")
-    except Exception as exc:
-        _log.exception("debug share failed")
-        error = redact_debug_support_text(exc)
-        raise HTTPException(status_code=500, detail=f"Failed: {error}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        # Unreachable / timed out (OSError), refused or answered without a reference
+        # (RuntimeError), or a malformed service URL (ValueError).
+        _log.warning("debug share to Nous failed: %s", redact_debug_support_text(exc))
+        raise HTTPException(status_code=502,
+                            detail=f"Upload failed: {redact_debug_support_text(exc)}")
 
-    return {"ok": True, "urls": result.urls, "failures": result.failures,
-            "redacted": result.redacted, "auto_delete_seconds": result.auto_delete_seconds}
+    return {"ok": True, "destination": "nous", "view_url": result.view_url,
+            "upload_id": result.upload_id, "expires_at": result.expires_at, "redacted": True}
 
 
 @logs_router.get("/api/logs")

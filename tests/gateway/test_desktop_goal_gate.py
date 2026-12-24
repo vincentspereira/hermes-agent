@@ -341,8 +341,15 @@ class SteerGateTestCase(unittest.TestCase):
         authority.sessions = {"s-steer": live}
         connection.authority = authority
         connection._typed_voice_stop = None
-        with mock.patch.object(sbc, "authorize", lambda *a, **k: None), \
-                mock.patch.object(desktop_screen, "side_agent_gate_notice_async",
+        async def _with_running(_sid, _generation, apply_cb):
+            return apply_cb()
+        authority.with_running_generation_async = _with_running
+        import gateway.session_control_actions as session_control_actions
+        # v1.0.7 defers steers while a goal runs; the harness has no store.
+        with mock.patch.object(session_control_actions, "has_running_goal",
+                               lambda *a, **k: False), \
+        mock.patch.object(sbc, "authorize", lambda *a, **k: None), \
+                mock.patch.object(desktop_screen, "side_agent_gate_notice",
                                   _steer_hold_notice), \
                 mock.patch.object(authority, "steer_agent") as steer_agent:
             with self.assertRaises(Exception) as ctx:
@@ -387,7 +394,9 @@ class SteerGateTestCase(unittest.TestCase):
         agent.steer.assert_called_once_with("nudge the plan")
 
 
-async def _steer_hold_notice(_authority, _sid, _texts, _subject):
+def _steer_hold_notice(_authority, _sid, _texts, _subject):
+    # The steer claim's apply() is SYNC since upstream's v1.0.0 refactor:
+    # it screens with the sync notice helper, so the fake is sync too.
     return "Held by the desktop intake screen"
 
 

@@ -788,7 +788,7 @@ def _message_texts(message) -> list:
     str SUBCLASS in real code, so they are excluded BEFORE the str
     check) and images are A6-deferred, so neither is screened."""
     try:
-        from tools.process_registry_notifications import TimelineNotification
+        from agent.completion_notices.rendering import TimelineNotification
         if isinstance(message, TimelineNotification):
             return []
     except Exception:

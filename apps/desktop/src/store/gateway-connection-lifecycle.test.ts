@@ -1,7 +1,6 @@
-import { JsonRpcGatewayError } from '@hermes/shared'
+// @vitest-environment jsdom
+import { JsonRpcGatewayError, LIVENESS_REPROBE_DELAY_MS } from '@hermes/shared'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-
-import { LIVENESS_REPROBE_DELAY_MS } from '@/lib/gateway-liveness-policy'
 
 // Connection lifecycle for registry-scoped secondary gateways:
 //
@@ -113,6 +112,25 @@ afterEach(() => {
   vi.clearAllMocks()
   vi.useRealTimers()
   delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+})
+
+it('logs the dial scope and profile as data and rethrows the original error', async () => {
+  const error = new Error('Dial failed')
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  installDesktop({ getConnectionFor: vi.fn().mockResolvedValue(descriptorFor('cloud', 'bot-%s')) })
+  gatewayMocks.connect.mockRejectedValueOnce(error)
+
+  try {
+    await expect(requestGatewayForAgent('cloud', 'bot-%s', 'session.list')).rejects.toBe(error)
+    expect(log).toHaveBeenCalledWith(
+      '[gateway] dial failed for',
+      'scope="conn:cloud::bot-%s"',
+      'profile="bot-%s":',
+      error
+    )
+  } finally {
+    log.mockRestore()
+  }
 })
 
 describe('a redial of the active route', () => {
@@ -775,6 +793,28 @@ describe('secondary stalled-dial budget', () => {
     expect(getConnectionFor.mock.calls.length).toBe(dialsAfterParking + 1)
   })
 
+  it('logs a parked scope literally and keeps the refusal error separate', async ({ onTestFinished }) => {
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    onTestFinished(() => {
+      warn.mockRestore()
+    })
+    const error = new Error('Invalid local gateway endpoint')
+    const getConnectionFor = vi.fn().mockResolvedValueOnce(descriptorFor('homelab', 'bot-%s')).mockRejectedValue(error)
+    installDesktop({ getConnectionFor })
+
+    await ensureGatewayForAgent('homelab', 'bot-%s')
+    gatewayMocks.instances[0]!.connectionState = 'closed'
+    reconnectSecondaryGateways()
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    expect(warn).toHaveBeenCalledWith(
+      '[gateway] parking scope="%s": local gateway ensure refused permanently',
+      'conn:homelab::bot-%s',
+      error
+    )
+  })
+
   it('parks a scope at once when its local gateway ensure fails permanently, and an explicit open re-arms it', async () => {
     vi.useFakeTimers()
 
@@ -787,7 +827,10 @@ describe('secondary stalled-dial budget', () => {
     ]) {
       closeSecondaryGateways()
       gatewayMocks.instances.length = 0
-      const getConnectionFor = vi.fn().mockResolvedValueOnce(descriptorFor('homelab', 'bot-a')).mockRejectedValue(new Error(permanent))
+      const getConnectionFor = vi
+        .fn()
+        .mockResolvedValueOnce(descriptorFor('homelab', 'bot-a'))
+        .mockRejectedValue(new Error(permanent))
       installDesktop({ getConnectionFor })
 
       await ensureGatewayForAgent('homelab', 'bot-a')
@@ -1169,5 +1212,80 @@ describe('retainGatewayForSessionTurn', () => {
     pruneSecondaryGateways(new Set())
 
     expect(gatewayMocks.instances[0].close).toHaveBeenCalled()
+  })
+})
+
+describe('reconnectSecondaryGateways stagger', () => {
+  it('dials the first burst immediately and staggers additional closed background profiles', async () => {
+    const getConnectionFor = vi.fn(async ({ connectionId, profile }: { connectionId: string; profile: string }) =>
+      descriptorFor(connectionId, profile)
+    )
+
+    const getGatewayWsUrlFor = vi.fn(async ({ profile }: { profile: string }) => ({
+      ok: true,
+      wsUrl: `wss://fleet.invalid/${profile}`
+    }))
+    installDesktop({ getConnectionFor, getGatewayWsUrlFor })
+
+    for (let i = 0; i < 8; i += 1) {
+      await ensureGatewayForAgent('fleet', `bot-${i}`)
+    }
+
+    for (const inst of gatewayMocks.instances) {
+      inst.connectionState = 'closed'
+    }
+
+    const scheduled: { delay: number; fn: () => void }[] = []
+    const realSetTimeout = globalThis.setTimeout
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      delay?: number
+    ) => {
+      if (typeof delay === 'number' && delay >= 120 && delay < 1_000) {
+        scheduled.push({ delay, fn: () => fn() })
+
+        return scheduled.length as unknown as ReturnType<typeof setTimeout>
+      }
+
+      return realSetTimeout(fn, delay)
+    }) as typeof setTimeout)
+
+    try {
+      const dialedProfiles = () => gatewayMocks.connect.mock.calls.map(call => call[0].split('/').pop())
+
+      gatewayMocks.connect.mockClear()
+      reconnectSecondaryGateways()
+
+      // First burst (bot-0..3) plus the active route (bot-7) dial with no stagger delay.
+      await vi.waitFor(() => expect(dialedProfiles().sort()).toEqual(['bot-0', 'bot-1', 'bot-2', 'bot-3', 'bot-7']))
+      // Remaining 3 background profiles are scheduled at 120ms, 240ms, and 360ms.
+      expect(scheduled.map(item => item.delay)).toEqual([120, 240, 360])
+
+      scheduled[0].fn()
+      await vi.waitFor(() =>
+        expect(dialedProfiles().sort()).toEqual(['bot-0', 'bot-1', 'bot-2', 'bot-3', 'bot-4', 'bot-7'])
+      )
+
+      scheduled[1].fn()
+      await vi.waitFor(() =>
+        expect(dialedProfiles().sort()).toEqual(['bot-0', 'bot-1', 'bot-2', 'bot-3', 'bot-4', 'bot-5', 'bot-7'])
+      )
+
+      scheduled[2].fn()
+      await vi.waitFor(() =>
+        expect(dialedProfiles().sort()).toEqual([
+          'bot-0',
+          'bot-1',
+          'bot-2',
+          'bot-3',
+          'bot-4',
+          'bot-5',
+          'bot-6',
+          'bot-7'
+        ])
+      )
+    } finally {
+      timeoutSpy.mockRestore()
+    }
   })
 })

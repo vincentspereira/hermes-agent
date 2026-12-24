@@ -501,7 +501,8 @@ class _Controls:
         from persistence.core.errors import AuthorityRefusal
         if not self.subscribed:
             raise AuthorityRefusal("permission_denied")
-        return SimpleNamespace(ref=ref, params=params)
+        return SimpleNamespace(ref=ref, params=params, interrupt_admission_id=None,
+                               hold_stops=0)
 
     async def authority_submit(self, actor, request, queue_while_restarting=False):
         self.submitted = request
@@ -779,7 +780,9 @@ class TestAuthorityWiring(unittest.TestCase):
 
         class _Auth:
             launch_sources = {}
-            sessions = {"s1": SimpleNamespace(source=SimpleNamespace(user_id="owner-1"))}
+            sessions = {"s1": SimpleNamespace(source=SimpleNamespace(user_id="owner-1"),
+                                              hold_stops=0, hold_successors={},
+                                              held_requests=set())}
 
             def __init__(self):
                 self.profile_id = "p1"
@@ -804,13 +807,17 @@ class TestAuthorityWiring(unittest.TestCase):
                 # Upstream's _submit passes the authority's gate into store.admissions.admit.
                 return None
 
+            def _wake_full_fifo(self, ref, exc=None):
+                # Upstream's v1.0.2 admission flow pokes the FIFO wake; nothing to wake here.
+                return None
+
             def _admission_gate(self, authorize_write, queue_only=False):
                 return None
 
-            def _admitted(self, ref, marker):
+            def _admitted(self, ref, marker, row=None):
                 return None
 
-            def _schedule_admitted(self, ref):
+            def _schedule_admitted(self, ref, *args):
                 return None
 
             def _release_refused_capture(self, request, payload):
@@ -820,9 +827,10 @@ class TestAuthorityWiring(unittest.TestCase):
         actor = SimpleNamespace(subject="owner-1")
         ref = SimpleNamespace(session_id="s1")
         request = SimpleNamespace(ref=ref, request_id="r1", intent="queue",
-                                  payload=dict(payload))
+                                  payload=dict(payload), interrupt_admission_id=None,
+                                  hold_stops=0)
 
-        async def fake_tracked_write(self_, admit, then=None, after=None, ordered=True):
+        async def fake_tracked_write(self_, admit, then=None, after=None, ordered=True, refused=None):
             return admit()
 
         @dataclass
