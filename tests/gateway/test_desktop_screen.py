@@ -863,7 +863,9 @@ class TestAuthorityWiring(unittest.TestCase):
             try:
                 self.loop = asyncio.new_event_loop()
                 receipt = self.loop.run_until_complete(
-                    SessionAuthority._submit(authority, actor, request))
+                    # v1.1.2 made `stops` a required kwarg on _submit; the stub session
+                    # pins hold_stops=0 (no Stop has arrived).
+                    SessionAuthority._submit(authority, actor, request, stops=0))
                 return receipt, calls, None
             except Exception as exc:
                 return None, calls, exc

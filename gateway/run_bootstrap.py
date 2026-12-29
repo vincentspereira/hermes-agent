@@ -511,6 +511,8 @@ async def _start_gateway_start_control_socket(runner):
                            RUN_NOW_VERB: cron_run_now_verb(runner, _main_loop)})
         _control_server.ticket_store = runner.session_ticket_store
         _control_server.private_handlers["replace-listener"] = replace_listener_verb(runner, _main_loop)
+        from gateway.room_link_listener import TARGET_VERB, target_verb
+        _control_server.private_handlers[TARGET_VERB] = target_verb(runner)
         # The public client lookup answers from the same descriptor ``identify`` does.
         from gateway.control_resolve import resolve_profile_handler
         _control_server.resolve_handler = resolve_profile_handler(_identify_runtime)
@@ -930,26 +932,12 @@ async def _start_gateway_listener_and_runner(
 
 
 async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list) -> Optional[bool]:
-    """``runner.start()``, then MCP discovery in the background. Returns the exit verdict when the
-    process must end before running mode (start failed, clean exit, aborted startup); None to
-    continue into cron."""
-    import asyncio  # module keeps no asyncio import at the top; the background discovery task needs it
-    from gateway.run import (_discover_gateway_mcp_tools, _resolve_gateway_exit_verdict,
-                             _shutdown_gateway_health_export, _shutdown_mcp_servers_nonblocking)
-
-    async def _post_readiness_mcp_discovery() -> None:
-        # post_readiness_mcp_discovery — MCP tool discovery walks every served profile sequentially
-        # (minutes on a multiplex fleet; each configured MCP server can block up to 120s), and it
-        # used to run BEFORE ``runner.start()``: no control socket, no adapters, no protocol ws
-        # existed while it ran, so a desktop app connecting during startup waited past its
-        # readiness deadline and surfaced ``gateway_starting:deadline`` (4513) on every cold start.
-        # Discovery stays executor-offloaded (loop stays responsive; #16856) and non-fatal — it now
-        # populates tools shortly after the gateway is usable instead of gating usability.
-        # ``report_startup_progress`` leases are a documented no-op once the watchdog disarms.
-        try:
-            await _discover_gateway_mcp_tools(runner.config)
-        except Exception:
-            logger.debug("MCP tool discovery failed (non-fatal)", exc_info=True)
+    """``runner.start()``, with MCP discovery beside it. Returns the exit verdict when the process must end
+    before running mode (start failed, clean exit, aborted startup); None to continue into cron."""
+    from gateway.run import (_resolve_gateway_exit_verdict, _shutdown_gateway_health_export,
+                             _shutdown_mcp_servers_nonblocking)
+    from gateway.run_mcp_startup import start_mcp_discovery
+    start_mcp_discovery(runner)
 
     try:
         success = await runner.start()
@@ -979,9 +967,8 @@ async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list) ->
             return _resolve_gateway_exit_verdict(runner, _signal_initiated_shutdown[0])
         finally:
             _shutdown_gateway_health_export(runner)
-    # Running mode entered: discovery is a background task now, so keep a strong reference on the
-    # runner (an unreferenced task can be garbage-collected mid-flight) and fall through to cron.
-    runner._post_readiness_mcp_discovery_task = asyncio.create_task(_post_readiness_mcp_discovery())
+    # Running mode entered: discovery was queued beside the start, and run_mcp_startup retains
+    # its task on the runner; fall through to cron.
     return None
 
 
@@ -1032,7 +1019,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
 async def _boot_platform_baseline(config: Optional[GatewayConfig]):
     """The launch home's platform files just before the start reads its config (none for a caller-supplied
     config, which the platform watcher never reconciles): the runner's watcher compares against these,
-    so an edit landing during the boot that follows (MCP discovery can take minutes) is applied once it
+    so an edit landing during the boot that follows is applied once it
     runs. A failed read leaves it to the runner's own, at its start."""
     if config is not None:
         return None
@@ -1134,6 +1121,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         # long ahead of it: one landing within the head start is in the runner's config; a slower one
         # (a clone, another installer's lock) leaves the ready platforms serving and starts when it lands.
         from gateway.run_platform_reconcile import recover_plugins_for_start, start_recovered_platforms
+        from gateway.run_catalog_recovery import begin_catalog_download
+        begin_catalog_download(profile_homes, skip=sessions_only)
         _recovered, _plugin_recovery = await recover_plugins_for_start(skip=sessions_only)
         if _recovered and config is None:
             resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
@@ -1223,6 +1212,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             await await_session_socket_preload(ws_preload)
             # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
             publish_gateway_runtime_ready(runner)
+            from gateway.run_catalog_recovery import start_owed_catalog_look
+            start_owed_catalog_look(runner)
             runner._start_systemd_watchdog()
             if idle_exit:
                 from gateway.run_idle_exit import arm_unmanaged_idle_exit
