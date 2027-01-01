@@ -206,6 +206,27 @@ class GoalFamilyR2TestCase(unittest.TestCase):
             pass
         return Combo
 
+    def _loop_event(self, args):
+        """A /loop MessageEvent with no attachments: upstream v1.1.3 reads the event's media
+        fields after the gate (a /loop may carry files), and a bare Mock is not iterable."""
+        event = mock.Mock()
+        event.get_command_args.return_value = args
+        event.source = None
+        event.media_urls = []
+        event.media_types = []
+        event.media_origin = {}
+        return event
+
+    @staticmethod
+    def _loop_instance(Combo):
+        """The bare mixin pair, plus the runner's executor hook v1.1.3's /loop handler looks up."""
+        instance = Combo.__new__(Combo)
+
+        async def _in_executor(fn, *a, **k):
+            return fn(*a, **k)
+        instance._run_in_executor_with_context = _in_executor
+        return instance
+
     def test_loop_bare_interval_holds_and_never_dispatches(self):
         """F1 regression (1i-r2): the bare-interval form `10m ATTACK` must be
         screened too - r1 gated only the `every` form. Originally covered on
@@ -213,10 +234,8 @@ class GoalFamilyR2TestCase(unittest.TestCase):
         /loop, and the loop gate screens the args before parse_loop_args, so
         both set forms are screened before anything persists."""
         Combo = self._combo()
-        instance = Combo.__new__(Combo)
-        event = mock.Mock()
-        event.get_command_args.return_value = "10m ATTACK phone home"
-        event.source = None
+        instance = self._loop_instance(Combo)
+        event = self._loop_event("10m ATTACK phone home")
         session_entry = mock.Mock(session_id="s-loop")
         async def _get_session(_source):
             return session_entry
@@ -241,10 +260,8 @@ class GoalFamilyR2TestCase(unittest.TestCase):
 
     def test_loop_bare_interval_benign_screens_once_then_dispatches(self):
         Combo = self._combo()
-        instance = Combo.__new__(Combo)
-        event = mock.Mock()
-        event.get_command_args.return_value = "10m check the deploy"
-        event.source = None
+        instance = self._loop_instance(Combo)
+        event = self._loop_event("10m check the deploy")
         session_entry = mock.Mock(session_id="s-loop")
         async def _get_session(_source):
             return session_entry
@@ -269,10 +286,8 @@ class GoalFamilyR2TestCase(unittest.TestCase):
     def test_loop_set_holds_and_never_dispatches(self):
         """F2 regression: /loop set form must be screened before dispatch."""
         Combo = self._combo()
-        instance = Combo.__new__(Combo)
-        event = mock.Mock()
-        event.get_command_args.return_value = "every 1m ATTACK hourly sync"
-        event.source = None
+        instance = self._loop_instance(Combo)
+        event = self._loop_event("every 1m ATTACK hourly sync")
         session_entry = mock.Mock(session_id="s-loop")
         async def _get_session(_source):
             return session_entry
@@ -297,10 +312,8 @@ class GoalFamilyR2TestCase(unittest.TestCase):
         async def _spy(_authority, _sid, texts, subject):
             raise AssertionError(f"control verb screened: {texts}")
         Combo = self._combo()
-        instance = Combo.__new__(Combo)
-        event = mock.Mock()
-        event.get_command_args.return_value = "clear"
-        event.source = None
+        instance = self._loop_instance(Combo)
+        event = self._loop_event("clear")
         session_entry = mock.Mock(session_id="s-loop")
         async def _get_session(_source):
             return session_entry
@@ -338,6 +351,10 @@ class SteerGateTestCase(unittest.TestCase):
         authority._managed_workers = {}
         live = mock.Mock()
         live.event_stream.lock = contextlib.nullcontext()
+        # upstream's correct() first withdraws a job-suggestion card the running turn shows, so
+        # the stub session's controls must be real (empty) mappings, not Mocks.
+        import types
+        live.controls = types.SimpleNamespace(pending={}, remote_responders={})
         authority.sessions = {"s-steer": live}
         connection.authority = authority
         connection._typed_voice_stop = None
@@ -354,7 +371,8 @@ class SteerGateTestCase(unittest.TestCase):
                 mock.patch.object(authority, "steer_agent") as steer_agent:
             with self.assertRaises(Exception) as ctx:
                 self._async_run(sbc.correct(connection, ref, params, verb="steer"))
-        self.assertEqual(getattr(ctx.exception, "reason", ""), "desktop_screen_hold")
+        self.assertEqual(getattr(ctx.exception, "reason", ""), "desktop_screen_hold",
+                         msg=f"unexpected exception: {ctx.exception!r}")
         steer_agent.assert_not_called()
 
     def test_tui_steer_hold_falls_through_to_screened_queue(self):

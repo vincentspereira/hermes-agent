@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 import unittest
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -840,17 +840,24 @@ class TestAuthorityWiring(unittest.TestCase):
             target_session_id: str = "s1"
             request_id: str = "r1"
             queued_owner_epoch: int = 0
+            payload: dict = field(default_factory=dict)
 
         class _Admissions:
             def admit(self, **kwargs):
                 calls["admit"] += 1
-                return _AdmissionRecord(), True
+                # upstream's record carries the admitted payload (the drain and the settlement read it)
+                return replace(_AdmissionRecord(), payload=dict(kwargs.get("payload") or {})), True
 
             def find(self, **kwargs):
                 return None
 
         class _Store:
             admissions = _Admissions()
+
+            class aio:
+                # upstream hops the admission write to the store pool via ``store.aio.call``;
+                # the tracked_write stub above runs ``admit`` inline, so there is nothing to hop to.
+                call = None
 
         import gateway.session_runtime_workers as workers
         real_write = workers.tracked_write

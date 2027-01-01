@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -611,7 +612,19 @@ async def test_slow_multi_platform_single_profile_prep_renews_systemd_boot_deadl
     deadline = 90.0
     expired: list[tuple[str, float, float]] = []
 
-    monkeypatch.setattr("gateway.run_adapters.time.monotonic", lambda: now)
+    # Only this module reads the frozen clock. The event loop's clock is time.monotonic() too
+    # (BaseEventLoop.time), and the per-profile loop yield between secondary prepares
+    # (`await asyncio.sleep(0.05)`: ws handshakes breathe across a 100-profile build) waits on
+    # it: frozen process-wide, that timer never fires.
+    class _FrozenTime:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def monotonic():
+            return now
+
+    monkeypatch.setattr("gateway.run_adapters.time", _FrozenTime())
 
     def notify(secs: float) -> bool:
         nonlocal deadline
