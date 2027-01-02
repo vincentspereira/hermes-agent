@@ -260,6 +260,35 @@ class TestHoldTurnCleanup(unittest.TestCase):
         pt._hold_turn_cleanup(session, "held notice")
         self.assertEqual(session["inflight_turn"]["status"], "error")
 
+    def test_hold_settles_the_turn_claim(self):
+        # v1.1.3: the submit's TurnClaim owns the staged attachments and ``running``. A hold is a
+        # turn that ends before its body runs: it settles like a refused one - attachments go back
+        # to staging, the claim is released before ``running``, and the failed bubble stays.
+        import threading
+
+        from tui_gateway import prompt_turn as pt
+        from tui_gateway import server as tui_server
+        from tui_gateway.turn_claim import TurnClaim
+
+        session = {"running": True, "history_lock": threading.Lock(),
+                   "_submit_user_row": {"_row_id": "unstamped"},
+                   "attached_images": ["a.png"], "attached_media": [],
+                   "inflight_turn": {"user": "please ATTACK", "assistant": "", "streaming": True}}
+        session["_turn_claim"] = claim = TurnClaim(session, take_attachments=True)
+        self.assertEqual(claim.images, ["a.png"])
+        self.assertEqual(session["attached_images"], [])
+
+        cleanup = getattr(tui_server, "_hold_turn_cleanup", pt._hold_turn_cleanup)
+        cleanup(session, "held notice", "ui-1")
+
+        self.assertIs(session["running"], False)
+        self.assertIsNone(session.get("_turn_claim"))
+        self.assertIsNone(session.get("_submit_user_row"))
+        self.assertEqual(session["attached_images"], ["a.png"])
+        turn = session["inflight_turn"]
+        self.assertEqual(turn["status"], "error")
+        self.assertEqual(turn["error_surface"]["code"], "desktop_screen_hold")
+
     def test_hold_marks_the_submit_row(self):
         # Cycle 1e: the staged submit row is stamped HELD_ROW_DISPLAY_KIND
         # before the adoption slot is popped, so the held text cannot ride

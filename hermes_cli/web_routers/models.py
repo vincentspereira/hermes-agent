@@ -160,8 +160,16 @@ def get_model_info(profile: Optional[str] = None):
         with _config_profile_scope(profile):
             effective_home = get_hermes_home()
             cfg_stat = _config_yaml_stat(effective_home)
-            model_cfg = load_config().get("model", "")
+        # _load_config_scoped is this same lock-free scope around load_config(); reading through it
+        # keeps upstream's probe tests' seam (they patch it) and the fleet cache key's stat in step.
+        config = _load_config_scoped(profile)
+        model_cfg = config.get("model", "")
         model_name, provider = _main_model_fields(model_cfg)
+        if not model_name:  # only an API key is set: name what a chat will really use
+            from hermes_cli.key_only_route import unset_model_route
+            with _config_profile_scope(profile):
+                key_provider, model_name = unset_model_route(config)
+            provider = key_provider or provider
         base_url = model_cfg.get("base_url", "") if isinstance(model_cfg, dict) else ""
         if _free_tier_pins_main_model(profile):
             from hermes_cli.anon_auth import GUEST_MODEL
@@ -227,12 +235,15 @@ async def get_model_options(
     include_unconfigured: bool = False,
     explicit_only: bool = False,
     picker_usage: bool = False,
+    removed_provider: Optional[str] = None,
 ):
     """Authenticated providers + curated model lists — REST twin of the ``model.options``
     JSON-RPC on tui_gateway, same response shape so ``ModelPickerDialog`` shares the types.
     ``profile`` scopes the picker context so the Models page reads the SAME profile
     /api/model/set writes. ``refresh`` busts the per-provider model-id disk cache
-    (picker's explicit "Refresh Models"); normal opens stay on the 1h cache."""
+    (picker's explicit "Refresh Models"); normal opens stay on the 1h cache.
+    ``removed_provider`` asks one question instead of listing: ``provider_removed`` says whether the
+    profile can no longer resolve that name. An older backend ignores it and answers the list."""
     with http_failure("GET /api/model/options failed", 500, detail="Failed to list model options"):
         skew_msg = _dashboard_code_skew_guard()
         if skew_msg:
@@ -247,6 +258,9 @@ async def get_model_options(
             # block 15s on a models.dev cache miss, and _profile_scope's RLock held across
             # that starves concurrent /api/config and freezes the server.
             with _config_profile_scope(profile):
+                if removed_provider:
+                    from hermes_cli.runtime_provider_custom import provider_removed
+                    return {"providers": [], "provider_removed": provider_removed(removed_provider)}
                 return build_model_options_payload(
                     load_picker_context(), explicit_only=bool(explicit_only), picker_usage=picker_usage is True,
                     include_unconfigured=bool(include_unconfigured), refresh=bool(refresh))

@@ -1,3 +1,4 @@
 # Files outside persistence/ allowed to keep raw state.db access: path<TAB>reason.
 # A new line needs a persistence-owner review (see Making storage changes in the session storage guide).
 hermes_cli/backup_sqlite.py	integrity check of the emergency snapshot copy; stdlib-only so Desktop runs it without app imports
+gateway/desktop_screen.py	fleet desktop intake screen: read-only (mode=ro, stdlib sqlite3) lookup of a session's stored launch source, to scope the screen to desktop-launched sessions; never writes

@@ -24,7 +24,8 @@ from unittest import mock
 from agent import tool_executor
 from agent.tool_executor import _ToolCallRef, _fetch_scan_withhold
 from gateway import desktop_screen
-from tools.budget_config import DEFAULT_BUDGET
+# upstream folded tools/budget_config.py into tools/results.py: DEFAULT_BUDGET lives there now
+from tools.results import DEFAULT_BUDGET
 
 
 class EngineStubHandler(BaseHTTPRequestHandler):
